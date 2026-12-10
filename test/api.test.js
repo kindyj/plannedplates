@@ -1188,3 +1188,25 @@ test("deleting an account in a shared household keeps the day's count and forget
   const twice = await Promise.all([1, 2].map(() => call("DELETE", "/account", { token: dee.token, body: { password: PASSWORD } })));
   assert.deepEqual(twice.map((r) => r.status), [200, 200]);
 });
+
+test("a session is only started for the account whose password was checked", async () => {
+  clock += 16 * 60_000;
+  const person = await signUp();
+  const row = db.prepare("SELECT * FROM users WHERE email = ?").get(person.email);
+  const sessions = () => db.prepare("SELECT count(*) AS n FROM sessions WHERE user_id = ?").get(row.id).n;
+
+  // The row the request read is replaced while it waits.
+  const signingIn = call("POST", "/auth/signin", { body: { email: person.email, password: PASSWORD } });
+  await new Promise((done) => setTimeout(done, 30));
+  db.prepare("DELETE FROM households WHERE id = ?").run(row.household_id);
+  const home = db.prepare("INSERT INTO households DEFAULT VALUES RETURNING id").get().id;
+  db.prepare("INSERT INTO users (id, household_id, email, password_hash) VALUES (?, ?, 'newcomer@example.com', 'another hash')").run(row.id, home);
+  assert.equal((await signingIn).status, 401);
+  assert.equal(sessions(), 0);
+
+  // Signing up answers with a session for the account it made, started before the email was sent.
+  const mails = sent.length;
+  const fresh = await signUp();
+  assert.equal(sent.length, mails + 1);
+  assert.equal((await call("GET", "/me", { token: fresh.token })).body.user.email, fresh.email);
+});

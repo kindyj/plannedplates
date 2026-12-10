@@ -152,13 +152,15 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     shared: db.prepare("SELECT count(*) AS n FROM users WHERE household_id = ?").get(user.household_id).n > 1,
   });
 
-  function startSession(userId) {
+  // Starts a session for the account in `user`, as it was read: the row must
+  // still hold the same password hash. A request that waited between reading
+  // the account and getting here is refused if the account has gone since.
+  function startSession(user) {
     const token = newToken();
-    db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(
-      hashToken(token),
-      userId,
-      now() + SESSION_DAYS * 86_400_000,
-    );
+    const made = db
+      .prepare("INSERT INTO sessions (token_hash, user_id, expires_at) SELECT ?, id, ? FROM users WHERE id = ? AND password_hash = ?")
+      .run(hashToken(token), now() + SESSION_DAYS * 86_400_000, user.id, user.password_hash);
+    if (made.changes === 0) throw new HttpError(401, "Sign in to continue.");
     return token;
   }
 
@@ -214,14 +216,17 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       throw new HttpError(409, "That email already has an account. Sign in instead.");
     }
     const passwordHash = await hashPassword(body.password);
-    const user = transaction(db, () => {
+    // The session is made with the account, before anything is waited for.
+    const { user, token } = transaction(db, () => {
       const household = db.prepare("INSERT INTO households DEFAULT VALUES RETURNING id").get();
-      return db
+      const user = db
         .prepare("INSERT INTO users (household_id, email, password_hash) VALUES (?, ?, ?) RETURNING *")
         .get(household.id, body.email, passwordHash);
+      return { user, token: startSession(user) };
     });
+    const answer = { token, user: publicUser(user) };
     await sendQuietly(sendVerification(user));
-    res.status(201).json({ token: startSession(user.id), user: publicUser(user) });
+    res.status(201).json(answer);
   });
 
   api.post("/auth/signin", async (req, res) => {
@@ -233,7 +238,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       throw new HttpError(401, "Wrong email or password.");
     }
     signInByEmail.clear(body.email);
-    res.json({ token: startSession(user.id), user: publicUser(user) });
+    res.json({ token: startSession(user), user: publicUser(user) });
   });
 
   api.post("/auth/verify", (req, res) => {
@@ -891,13 +896,19 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       const byPerson = db.prepare("SELECT count(*) AS n FROM ai_calls WHERE user_id = ? AND utc_day = ? AND purpose = ?").get(user.id, utcDay, purpose).n;
       if (Math.max(byHousehold, byPerson) >= cap) throw new HttpError(429, refusal);
       return db
-        .prepare("INSERT INTO ai_calls (household_id, user_id, utc_day, purpose) VALUES (?, ?, ?, ?) RETURNING id")
+        .prepare("INSERT INTO ai_calls (household_id, user_id, utc_day, purpose) VALUES (?, ?, ?, ?) RETURNING id, user_id")
         .get(user.household_id, user.id, utcDay, purpose);
     });
   }
 
+  // Written to the call as it was counted: the row for this person, not yet filled in.
   function recordUsage(call, usage) {
-    db.prepare("UPDATE ai_calls SET input_tokens = ?, output_tokens = ? WHERE id = ?").run(usage.input_tokens, usage.output_tokens, call.id);
+    db.prepare("UPDATE ai_calls SET input_tokens = ?, output_tokens = ? WHERE id = ? AND user_id = ? AND input_tokens = 0 AND output_tokens = 0").run(
+      usage.input_tokens,
+      usage.output_tokens,
+      call.id,
+      call.user_id,
+    );
   }
 
   api.post("/weeks/:start/suggest", async (req, res) => {
@@ -1101,7 +1112,9 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       // Saved as far as the household's limit allows; the rest stay unknown.
       const saved = transaction(db, () => {
         // The answer is for the household that asked; the person may have left it while waiting.
-        const still = db.prepare("SELECT 1 FROM users WHERE id = ? AND household_id = ?").get(req.user.id, req.household);
+        const still = db
+          .prepare("SELECT 1 FROM users JOIN sessions ON sessions.user_id = users.id WHERE users.id = ? AND household_id = ? AND token_hash = ?")
+          .get(req.user.id, req.household, req.sessionHash);
         if (!still) return [];
         return asked.filter(([name], i) => items[i] && saveFact(req.household, name, { price: items[i].price, kind: items[i].kind, by: "estimate" }));
       });
