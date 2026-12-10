@@ -4,28 +4,43 @@ import { Pressable, View } from 'react-native';
 
 import { Body, Button, Card, Chip, Field, Label, Notice, Screen, styles as ui } from '@/components/ui';
 import { useLoad } from '@/hooks/use-load';
-import { api, SLOTS, type RecipeSummary, type Slot } from '@/lib/api';
+import { api, SLOTS, type PastTitle, type RecipeSummary, type Role, type Slot } from '@/lib/api';
 import { dayName, shortDate } from '@/lib/dates';
 import { leave } from '@/lib/nav';
 
 const loadRecipes = () => api<{ recipes: RecipeSummary[] }>('GET', '/recipes');
+const loadTitles = () => api<{ titles: PastTitle[] }>('GET', '/plan/titles');
+
+// What is in a picker: the words typed, and the recipe picked if there is one.
+type Picked = { text: string; recipeId: number | null };
+const NOTHING: Picked = { text: '', recipeId: null };
+
+function mealOf(picked: Picked) {
+  if (picked.recipeId != null) return { recipe_id: picked.recipeId };
+  const title = picked.text.trim();
+  return title ? { title } : null;
+}
 
 export default function AddMealScreen() {
   const { date } = useLocalSearchParams<{ date: string }>();
   const [slot, setSlot] = useState<Slot>('dinner');
-  const [title, setTitle] = useState('');
+  const [main, setMain] = useState(NOTHING);
+  const [side, setSide] = useState(NOTHING);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const { data } = useLoad(loadRecipes);
+  const recipes = useLoad(loadRecipes).data?.recipes ?? [];
+  const titles = useLoad(loadTitles).data?.titles ?? [];
 
-  const words = title.trim().toLowerCase();
-  const matches = (data?.recipes ?? []).filter((r) => r.title.toLowerCase().includes(words)).slice(0, 30);
+  const mainMeal = mealOf(main);
+  const sideMeal = slot === 'dinner' ? mealOf(side) : null;
 
-  async function add(meal: { recipe_id: number } | { title: string }) {
+  async function add() {
+    if (!mainMeal) return;
     setBusy(true);
     setProblem(null);
     try {
-      await api('POST', '/plan', { date, slot, ...meal });
+      // One request, so a dinner is never saved without the side picked with it.
+      await api('POST', '/plan', { date, slot, ...mainMeal, ...(sideMeal && { side: sideMeal }) });
       leave('/');
     } catch (err) {
       setProblem((err as Error).message);
@@ -43,28 +58,89 @@ export default function AddMealScreen() {
           <Chip key={s} title={s} selected={s === slot} onPress={() => setSlot(s)} />
         ))}
       </View>
-      <Field
-        label="What are you having?"
-        placeholder="Type a meal, or pick a recipe below"
-        value={title}
-        onChangeText={setTitle}
-        maxLength={120}
-        autoFocus
-        returnKeyType="done"
-        onSubmitEditing={() => words && add({ title: title.trim() })}
-      />
-      <Button title={words ? `Add “${title.trim()}”` : 'Add'} busy={busy} disabled={!words} onPress={() => add({ title: title.trim() })} />
-      <Notice text={problem} danger />
 
-      {matches.length > 0 && (
+      <MealPicker
+        label="What are you having?"
+        placeholder="Type a meal, or pick one below"
+        role="main"
+        picked={main}
+        onPick={setMain}
+        recipes={recipes}
+        titles={titles}
+        autoFocus
+        onSubmit={add}
+      />
+      {slot === 'dinner' && (
+        <MealPicker
+          label="Side (optional)"
+          placeholder="Salad, garlic bread…"
+          role="side"
+          picked={side}
+          onPick={setSide}
+          recipes={recipes}
+          titles={titles}
+          onSubmit={add}
+        />
+      )}
+
+      <Button title={sideMeal ? 'Add dinner and side' : 'Add'} busy={busy} disabled={!mainMeal} onPress={add} />
+      <Notice text={problem} danger />
+    </Screen>
+  );
+}
+
+type PickerProps = {
+  label: string;
+  placeholder: string;
+  role: Role;
+  picked: Picked;
+  onPick: (picked: Picked) => void;
+  recipes: RecipeSummary[];
+  titles: PastTitle[];
+  autoFocus?: boolean;
+  onSubmit: () => void;
+};
+
+// A text field with the household's earlier names and recipes offered under
+// it. Tapping one fills the field; typing again lets go of a picked recipe.
+function MealPicker({ label, placeholder, role, picked, onPick, recipes, titles, autoFocus, onSubmit }: PickerProps) {
+  const words = picked.text.trim().toLowerCase();
+  const settled = picked.recipeId != null;
+  // The main dish lists every recipe before anything is typed. A side waits
+  // for a letter, so the screen is not two long lists.
+  const showRecipes = !settled && (role === 'main' || words !== '');
+  const before = settled
+    ? []
+    : titles.filter((t) => t.role === role && t.title.toLowerCase().includes(words) && t.title.toLowerCase() !== words).slice(0, 6);
+  const matches = showRecipes ? recipes.filter((r) => r.title.toLowerCase().includes(words)).slice(0, role === 'main' ? 30 : 8) : [];
+
+  return (
+    <View style={ui.stack}>
+      <Field
+        label={label}
+        placeholder={placeholder}
+        value={picked.text}
+        onChangeText={(text) => onPick({ text, recipeId: null })}
+        maxLength={120}
+        autoFocus={autoFocus}
+        returnKeyType="done"
+        onSubmitEditing={onSubmit}
+      />
+      {settled && <Body muted>One of your recipes: its ingredients go on the grocery list.</Body>}
+      {(before.length > 0 || matches.length > 0) && (
         <Card>
-          <Label>Your recipes</Label>
+          {before.length > 0 && <Label>Had before</Label>}
+          {before.map((t) => (
+            <Pressable key={t.title} accessibilityRole="button" onPress={() => onPick({ text: t.title, recipeId: null })} style={ui.check}>
+              <Body>{t.title}</Body>
+            </Pressable>
+          ))}
+          {matches.length > 0 && <Label>Your recipes</Label>}
           {matches.map((recipe) => (
             <Pressable
               key={recipe.id}
               accessibilityRole="button"
-              disabled={busy}
-              onPress={() => add({ recipe_id: recipe.id })}
+              onPress={() => onPick({ text: recipe.title, recipeId: recipe.id })}
               style={ui.check}>
               <Body>
                 {recipe.favorite ? '★ ' : ''}
@@ -74,6 +150,6 @@ export default function AddMealScreen() {
           ))}
         </Card>
       )}
-    </Screen>
+    </View>
   );
 }

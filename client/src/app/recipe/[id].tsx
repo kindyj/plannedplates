@@ -20,10 +20,15 @@ const toDraft = (recipe: Recipe): Draft => ({
 });
 
 export default function RecipeScreen() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+  // title and entry arrive from a typed meal on the plan that is being made
+  // into a recipe: the recipe starts with that name and the meal is linked to it.
+  const { id, title, entry } = useLocalSearchParams<{ id: string; title?: string; entry?: string }>();
   const isNew = id === 'new';
   const [recipe, setRecipe] = useState<Recipe | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(isNew ? EMPTY : null);
+  const [draft, setDraft] = useState<Draft | null>(isNew ? { ...EMPTY, title: title ?? '' } : null);
+  // The recipe a first Save created, kept so that a second Save after a failed
+  // link to the planned meal does not create it again.
+  const [createdId, setCreatedId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
 
@@ -51,8 +56,10 @@ export default function RecipeScreen() {
     };
     try {
       if (isNew) {
-        const created = await api<{ recipe: Recipe }>('POST', '/recipes', body);
-        router.replace(`/recipe/${created.recipe.id}`);
+        const newId = createdId ?? (await api<{ recipe: Recipe }>('POST', '/recipes', body)).recipe.id;
+        setCreatedId(newId);
+        if (entry && /^\d+$/.test(entry)) await api('PUT', `/plan/${entry}/recipe`, { recipe_id: newId });
+        router.replace(`/recipe/${newId}`);
         return;
       }
       setRecipe((await api<{ recipe: Recipe }>('PUT', `/recipes/${id}`, body)).recipe);
@@ -64,7 +71,7 @@ export default function RecipeScreen() {
   }
 
   async function remove() {
-    const ok = await confirm('Delete this recipe?', 'Meals already planned keep their name but lose their ingredients.', 'Delete');
+    const ok = await confirm('Delete this recipe?', 'Meals already planned keep their name and go on the grocery list as one item.', 'Delete');
     if (!ok) return;
     try {
       await api('DELETE', `/recipes/${id}`);

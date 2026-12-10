@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS plan_entries (
   note TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS plan_household_date ON plan_entries(household_id, date);
+CREATE INDEX IF NOT EXISTS plan_household_recipe ON plan_entries(household_id, recipe_id);
+CREATE INDEX IF NOT EXISTS plan_recipe ON plan_entries(recipe_id);
 
 CREATE TABLE IF NOT EXISTS grocery_checks (
   household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
@@ -96,7 +98,30 @@ export function openDb(path, journalMode = "WAL") {
   db.exec("PRAGMA foreign_keys = ON");
   if (path !== ":memory:") db.exec(`PRAGMA journal_mode = ${journalMode}`);
   db.exec(SCHEMA);
+  for (const [table, column, definition] of ADDED_COLUMNS) addColumn(db, table, column, definition);
   return db;
+}
+
+// Columns added after the first version. CREATE TABLE IF NOT EXISTS leaves an
+// existing table as it is, so each of these is added to it here, once. A new
+// column goes in this list, not in SCHEMA.
+const ADDED_COLUMNS = [
+  // A side is planned beside a main dish in the same slot.
+  ["plan_entries", "role", "TEXT NOT NULL DEFAULT 'main' CHECK (role IN ('main', 'side'))"],
+  // 1 keeps the meal on the plan and off the grocery list.
+  ["plan_entries", "have", "INTEGER NOT NULL DEFAULT 0"],
+];
+
+function addColumn(db, table, column, definition) {
+  const present = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
+  if (present) return;
+  try {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  } catch (err) {
+    // Another process opening the same database added it between the check
+    // and here: that is the outcome wanted.
+    if (!/duplicate column name/i.test(err.message)) throw err;
+  }
 }
 
 // Runs fn inside one transaction. fn must be synchronous: a transaction held

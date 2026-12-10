@@ -202,6 +202,7 @@ export const styles = StyleSheet.create({
   tick: { fontSize: 16, fontWeight: '700', lineHeight: 20 },
   struck: { textDecorationLine: 'line-through' },
   grow: { flex: 1 },
+  stack: { gap: Spacing.two },
   row: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
   wrap: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
   between: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.two },

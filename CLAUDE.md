@@ -31,6 +31,7 @@ Weekly meal planner for phones: a week's plan, a recipe library, a grocery list 
 - **Sign-in is a bearer token, never a cookie.** The iPhone app and the website use the same routes. Only the token's hash is stored.
 - **A day is the device's local date,** sent as `YYYY-MM-DD`. The server never decides what day it is for a plan; the one exception is the daily cap on suggestions, counted by UTC day.
 - **A Claude call goes through `server/suggest.js`, is counted in `ai_calls` before it is made, and needs a confirmed email.** Open sign-up means anyone can spend the API key.
+- **A column added to a table that already exists goes in `ADDED_COLUMNS` in `server/db.js`,** not in `SCHEMA`. `CREATE TABLE IF NOT EXISTS` leaves the live database's table as it is, so a column written only into `SCHEMA` exists in tests and is missing on the host.
 - **A transaction is one synchronous call** (`transaction()` in `server/db.js`), never held open across an `await`.
 - **Every server a test starts listens on `127.0.0.1`.** With no host it is reachable from the local network and opens a Windows firewall prompt.
 - **Limits are `LIMITS` in `server/app.js`,** the same for everyone.
