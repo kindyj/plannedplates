@@ -683,6 +683,14 @@ test("a week's list is split into orders that each reach the target, first day a
     target: 40,
   });
   assert.deepEqual(flour.map((o) => [o.items.length, o.total]), [[4, 65]]);
+  // With a third day that stands alone, where the first order closes shows: it needs the fish.
+  const closes = buildOrders({
+    days,
+    items: [food("flour", days[0], 15, "flour|cup"), food("flour", days[0], 15, "flour|tbsp"), food("roast", days[0], 20), food("fish", days[1], 30), food("lamb", days[2], 40)],
+    minimum: 35,
+    target: 40,
+  });
+  assert.deepEqual(closes.map((o) => o.total), [65, 40]);
   // An order between the minimum and the target is not short.
   assert.equal(buildOrders({ days, items: [food("roast", days[0], 37)], minimum: 35, target: 40 })[0].short, false);
 });
@@ -860,4 +868,28 @@ test("a price call asks about a limited number of items, and remembered items ha
   for (let n = 0; n < LIMITS.ticksPerWeek - 1; n++) mark.run(household, `old mark ${n}`);
   assert.equal((await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: keys.slice(0, 2), placed: true } })).status, 400);
   assert.equal((await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: keys.slice(0, 1), placed: true } })).status, 200);
+});
+
+test("a pantry item in two units is bought once, with the first day that needs it", async () => {
+  const { token } = await signUp();
+  const price = (name, amount) => call("PUT", "/items/fact", { token, body: { name, price: amount, kind: "food" } });
+  const plan = async (date, title, ingredients_text) => {
+    const recipe = (await call("POST", "/recipes", { token, body: { title, ingredients_text } })).body.recipe;
+    await call("POST", "/plan", { token, body: { date, slot: "dinner", recipe_id: recipe.id, title } });
+  };
+  await plan("2026-12-07", "Monday roast", "1 can capers\n1 cup flour\n1 tbsp olive oil");
+  await plan("2026-12-12", "Saturday bake", "1 can pickles\n2 tbsp flour\n0.25 cup olive oil");
+  for (const [name, amount] of [["capers", 40], ["pickles", 30], ["flour", 5], ["olive oil", 8]]) await price(name, amount);
+
+  // Saturday's order is only the pickles, $30, under the minimum, so the week is one order:
+  // the flour and oil are in it once each.
+  const week = (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  assert.deepEqual(week.orders.map((o) => [o.days, o.total, o.short]), [[["2026-12-07", "2026-12-12"], 83, false]]);
+  assert.equal(week.unknown, 0);
+
+  // Added by hand as well, a name is bought with the first order.
+  await price("pickles", 45);
+  await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "Pickles" } });
+  const again = (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  assert.deepEqual(again.orders.map((o) => o.total), [98]);
 });

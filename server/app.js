@@ -748,7 +748,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // with the price and kind the household has for it.
   //
   // Food that does not keep (FRESH) is a line for each day it is needed, so it
-  // can be ordered close to that day; everything else is one line for the
+  // can be ordered close to that day; everything else is bought once for the
   // week, on the first day it is needed.
   function orderLines(household, start) {
     const rows = weekRows(household, start);
@@ -782,10 +782,22 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
         known: fact != null && fact.price != null && fact.kind != null,
       };
     };
-    return [
-      ...perDay.map((item) => line(`${item.key}@${item.day}`, item.key, item, item.day)),
+    const once = [
       ...perWeek.map((item) => line(item.key, item.key, item, item.day)),
       ...list.extras.map((extra) => line(`extra:${extra.id}`, `extra:${extra.id}`, extra, null)),
+    ];
+    // What is bought once for the week is bought with the first day any line of
+    // that name needs it, in whatever unit: flour by the cup on Monday and by
+    // the spoon on Saturday is one bag, in Monday's order. An added item
+    // belongs to no day, which puts the name in the first order.
+    const firstDay = new Map();
+    for (const item of once) {
+      const known = firstDay.get(item.fact);
+      firstDay.set(item.fact, known === undefined ? item.day : known == null || item.day == null ? null : known < item.day ? known : item.day);
+    }
+    return [
+      ...perDay.map((item) => line(`${item.key}@${item.day}`, item.key, item, item.day)),
+      ...once.map((item) => ({ ...item, day: firstDay.get(item.fact) })),
     ].filter((item) => !item.checked);
   }
 
