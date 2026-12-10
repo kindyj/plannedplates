@@ -30,7 +30,7 @@ export default function InviteScreen() {
 
 function Answer({ token }: { token: string }) {
   const { user, refresh, signOut } = useSession();
-  const { data, error } = useLoad(useCallback(() => api<Invitation>('GET', `/invitations/${token}`), [token]));
+  const { data, error } = useLoad(useCallback(() => api<Invitation>('POST', '/invitations/show', { token }), [token]));
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const home = () => router.replace('/');
@@ -39,7 +39,7 @@ function Answer({ token }: { token: string }) {
     setBusy(true);
     setProblem(null);
     try {
-      await api<{ user: User }>('POST', `/invitations/${token}/accept`);
+      await api<{ user: User }>('POST', '/invitations/accept', { token });
       await refresh();
       home();
     } catch (err) {
@@ -89,9 +89,9 @@ function Answer({ token }: { token: string }) {
       <Card>
         <Body>After you join, you both see and change the same plan and list.</Body>
         {others > 0 ? (
-          <Body muted>What you have now stays with the people you share it with, and you will no longer see it.</Body>
+          <Body muted>Your recipes, plans and lists now stay with the people you share them with, and you will no longer see them.</Body>
         ) : have ? (
-          <Body muted>What you have now is not brought along: your {have} will be deleted.</Body>
+          <Body muted>What you have now is not brought along: your {have}, with your grocery lists and remembered prices, will be deleted.</Body>
         ) : null}
       </Card>
       <Notice text={problem} danger />

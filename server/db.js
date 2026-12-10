@@ -30,9 +30,13 @@ CREATE TABLE IF NOT EXISTS invitations (
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   -- 1 once it is accepted or withdrawn. The row is kept for a day so that
-  -- invitations sent can be counted.
+  -- invitations sent can be counted, and it moves with the person who sent
+  -- it when they change household.
   closed INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS users_household ON users(household_id);
+CREATE INDEX IF NOT EXISTS invitations_household ON invitations(household_id);
+CREATE INDEX IF NOT EXISTS invitations_sender ON invitations(invited_by, created_at);
 CREATE TABLE IF NOT EXISTS email_tokens (
   token_hash TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

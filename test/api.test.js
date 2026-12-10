@@ -913,17 +913,18 @@ test("two people share a household: invite, accept, the same data, remove and le
   const token = tokenFor(ben);
 
   // The invitation is for the address it was sent to.
-  const wrong = await call("GET", `/invitations/${token}`, { token: cat.token });
+  const wrong = await call("POST", "/invitations/show", { token: cat.token, body: { token } });
   assert.equal(wrong.body.for_me, false);
-  assert.equal((await call("POST", `/invitations/${token}/accept`, { token: cat.token })).status, 403);
+  assert.equal((await call("POST", "/invitations/accept", { token: cat.token, body: { token } })).status, 403);
   assert.equal((await call("GET", "/recipes", { token: cat.token })).body.recipes.length, 0);
 
-  const shown = (await call("GET", `/invitations/${token}`, { token: ben.token })).body;
+  const shown = (await call("POST", "/invitations/show", { token: ben.token, body: { token } })).body;
   assert.deepEqual(shown, { from: ann.email, email: ben.email, for_me: true, already: false, leaving: { recipes: 1, meals: 0, others: 0 } });
-  const joined = await call("POST", `/invitations/${token}/accept`, { token: ben.token });
+  const accept = (person, link) => call("POST", "/invitations/accept", { token: person.token, body: { token: link } });
+  const joined = await accept(ben, token);
   assert.equal(joined.status, 200);
   assert.deepEqual([joined.body.user.shared, joined.body.user.email_verified], [true, true]);
-  assert.equal((await call("POST", `/invitations/${token}/accept`, { token: ben.token })).status, 400, "a link works once");
+  assert.equal((await accept(ben, token)).status, 400, "a link works once");
   assert.equal(db.prepare("SELECT count(*) AS n FROM recipes WHERE title = ?").get("Ben's old chili").n, 0);
 
   // Both read and change the same recipes, plan and list.
@@ -946,7 +947,7 @@ test("two people share a household: invite, accept, the same data, remove and le
 
   // Ben comes back and then leaves; Ann's data stays with Ann.
   await invite(ann, ben);
-  await call("POST", `/invitations/${tokenFor(ben)}/accept`, { token: ben.token });
+  await accept(ben, tokenFor(ben));
   // Today's suggestions count against him after leaving too.
   await call("POST", "/weeks/2026-12-07/suggest", { token: ben.token, body: { on_hand: "rice" } });
   assert.equal((await call("POST", "/household/leave", { token: ben.token })).status, 200);
@@ -958,11 +959,11 @@ test("two people share a household: invite, accept, the same data, remove and le
   await invite(ann, cat);
   const pending = (await household(ann)).body.invitations;
   await call("DELETE", `/household/invitations/${pending[0].id}`, { token: ann.token });
-  assert.equal((await call("GET", `/invitations/${tokenFor(cat)}`, { token: cat.token })).status, 400);
+  assert.equal((await call("POST", "/invitations/show", { token: cat.token, body: { token: tokenFor(cat) } })).status, 400);
 
   // Deleting an account that shares leaves the household to the others.
   await invite(ann, cat);
-  await call("POST", `/invitations/${tokenFor(cat)}/accept`, { token: cat.token });
+  await accept(cat, tokenFor(cat));
   assert.equal((await call("DELETE", "/account", { token: ann.token, body: { password: PASSWORD } })).status, 200);
   assert.deepEqual((await call("GET", "/recipes", { token: cat.token })).body.recipes.map((r) => r.title), ["Ann's roast"]);
   assert.deepEqual((await household(cat)).body.members.map((m) => [m.email, m.first]), [[cat.email, true]]);
@@ -995,7 +996,7 @@ test("invitations have limits, expire, and belong to one household", async () =>
   // An invitation not answered in time stops working, and the day's count starts again.
   const token = linkToken(lastMailTo("first@example.com"));
   clock += 8 * 86_400_000;
-  assert.equal((await call("GET", `/invitations/${token}`, { token: eve.token })).status, 400);
+  assert.equal((await call("POST", "/invitations/show", { token: eve.token, body: { token } })).status, 400);
   assert.equal((await invite(ann, "later@example.com")).status, 201);
   assert.equal(db.prepare("SELECT count(*) AS n FROM invitations WHERE email = 'first@example.com'").get().n, 0, "old rows are cleared");
 
@@ -1004,4 +1005,76 @@ test("invitations have limits, expire, and belong to one household", async () =>
   for (let n = 0; n < LIMITS.members - 2; n++) fill.run(`hash ${n}`, `fill${n}@example.com`, clock + 1000, ann.email);
   assert.equal((await invite(ann, "toomany@example.com")).status, 400);
   clock -= 8 * 86_400_000;
+});
+
+test("what is counted by the day follows a person from household to household", async () => {
+  clock += 16 * 60_000;
+  const [ann, ben, cat] = [await signUp(), await signUp(), await signUp()];
+  for (const person of [ann, ben, cat]) await verify(person);
+  const invite = (from, to) => call("POST", "/household/invitations", { token: from.token, body: { email: to.email ?? to } });
+  const accept = (person) =>
+    call("POST", "/invitations/accept", { token: person.token, body: { token: linkToken(sent.findLast((mail) => mail.to === person.email && mail.subject.includes("invitation"))) } });
+  const suggest = (person) => call("POST", "/weeks/2026-12-07/suggest", { token: person.token, body: { on_hand: "rice" } });
+  const household = (person) => call("GET", "/household", { token: person.token });
+
+  // Ben uses the day's suggestions, then joins Ann and leaves again: none are left for either.
+  for (let n = 0; n < LIMITS.aiCallsPerDay; n++) assert.equal((await suggest(ben)).status, 200);
+  assert.equal((await invite(ann, ben)).status, 201);
+  assert.equal((await accept(ben)).status, 200);
+  assert.equal((await suggest(ben)).status, 429);
+  assert.equal((await suggest(ann)).status, 429);
+  assert.equal((await call("POST", "/household/leave", { token: ben.token })).status, 200);
+  assert.equal((await suggest(ben)).status, 429);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM ai_calls WHERE input_tokens > 0").get().n >= LIMITS.aiCallsPerDay, true, "the record of what the calls used is kept");
+
+  // Cat sends the day's invitations, then joins Ben and leaves: none are left to send.
+  for (let n = 0; n < LIMITS.invitationsPerDay; n++) assert.equal((await invite(cat, `friend${n}@example.com`)).status, 201);
+  assert.equal((await invite(ben, cat)).status, 201);
+  assert.equal((await accept(cat)).status, 200);
+  assert.equal((await invite(cat, "another@example.com")).status, 429);
+  // Joining closed what Cat had sent, and Ben's household is not filled by it.
+  assert.deepEqual((await household(ben)).body.invitations, []);
+  assert.equal((await call("POST", "/household/leave", { token: cat.token })).status, 200);
+  assert.equal((await invite(cat, "another@example.com")).status, 429);
+
+  // An invitation from someone who then leaves no longer works.
+  await invite(ben, ann);
+  assert.equal((await accept(ann)).status, 200);
+  assert.equal((await invite(ann, cat)).status, 201);
+  await call("POST", "/household/leave", { token: ann.token });
+  assert.equal((await accept(cat)).status, 400);
+
+  // Asking the same address again replaces the earlier invitation, and one refused uses up none of its emails.
+  for (let n = 0; n < 8; n++) assert.equal((await invite(ann, ann)).status, 400);
+  await invite(ben, "twice@example.com");
+  await invite(ben, "twice@example.com");
+  assert.deepEqual((await household(ben)).body.invitations.map((i) => i.email), ["twice@example.com"]);
+  assert.equal((await call("POST", "/auth/resend-verification", { token: (await signUp()).token })).status, 200);
+});
+
+test("the one who may remove is whoever has been in the household longest, and a full household takes nobody", async () => {
+  clock += 16 * 60_000;
+  const [ann, ben, cat] = [await signUp(), await signUp(), await signUp()];
+  await verify(ann);
+  const invite = (from, to) => call("POST", "/household/invitations", { token: from.token, body: { email: to.email } });
+  const accept = (person) =>
+    call("POST", "/invitations/accept", { token: person.token, body: { token: linkToken(sent.findLast((mail) => mail.to === person.email && mail.subject.includes("invitation"))) } });
+  // Cat signed up after Ben but joins first, so Cat is the longer-standing of the two.
+  await invite(ann, ben);
+  await invite(ann, cat);
+  clock += 1000;
+  await accept(cat);
+  clock += 1000;
+  await accept(ben);
+  await call("POST", "/household/leave", { token: ann.token });
+  const people = (await call("GET", "/household", { token: ben.token })).body;
+  assert.deepEqual(people.members.map((m) => [m.email, m.first]), [[cat.email, true], [ben.email, false]]);
+  assert.equal(people.can_remove, false);
+
+  // An invitation still open when the household fills up is refused.
+  const dan = await signUp();
+  await invite(cat, dan);
+  const fill = db.prepare("INSERT INTO users (household_id, email, password_hash) SELECT household_id, ?, 'x' FROM users WHERE email = ?");
+  for (let n = 0; n < LIMITS.members - 2; n++) fill.run(`lodger${n}@example.com`, cat.email);
+  assert.equal((await accept(dan)).status, 400);
 });

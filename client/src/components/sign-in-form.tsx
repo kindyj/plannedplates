@@ -6,11 +6,11 @@ import { useTheme } from '@/hooks/use-theme';
 import { useSession } from '@/lib/session';
 
 // The email and password fields, for signing in or creating an account.
-export function SignInForm({ startWith = '', create = false }: { startWith?: string; create?: boolean }) {
+export function SignInForm({ create = false }: { create?: boolean }) {
   const theme = useTheme();
   const { signIn, signUp } = useSession();
   const [creating, setCreating] = useState(create);
-  const [email, setEmail] = useState(startWith);
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);

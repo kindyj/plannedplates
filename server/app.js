@@ -726,18 +726,30 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     return row;
   }
 
-  // Must run inside a transaction. Puts the person in a household of their
-  // own, with the settings of the one they leave. Today's Claude calls are
-  // counted against the new household too, so leaving does not start the day's
-  // allowance again.
-  function moveOut(user) {
+  // Must run inside a transaction. Moves a person to another household. What
+  // is counted by the day goes with them: today's Claude calls of the
+  // household they leave count in the one they arrive in, and the invitations
+  // they sent, now closed, stay theirs.
+  function rehome(user, household, joinedAt) {
     const old = user.household_id;
+    db.prepare("UPDATE invitations SET closed = 1, household_id = ? WHERE invited_by = ?").run(household, user.id);
+    db.prepare("UPDATE users SET household_id = ?, joined_at = ? WHERE id = ?").run(household, joinedAt, user.id);
+    if (db.prepare("SELECT 1 FROM users WHERE household_id = ?").get(old)) {
+      db.prepare("INSERT INTO ai_calls (household_id, utc_day, purpose) SELECT ?, utc_day, purpose FROM ai_calls WHERE household_id = ? AND utc_day = ?").run(household, old, utcDayNow());
+    } else {
+      // Nobody is left there: its calls move, and the rest goes with its last member.
+      db.prepare("UPDATE ai_calls SET household_id = ? WHERE household_id = ? AND utc_day = ?").run(household, old, utcDayNow());
+      db.prepare("DELETE FROM households WHERE id = ?").run(old);
+    }
+  }
+
+  // Must run inside a transaction. Puts the person in a household of their
+  // own, with the settings of the one they leave.
+  function moveOut(user) {
     const fresh = db
       .prepare("INSERT INTO households (week_starts_on, order_minimum) SELECT week_starts_on, order_minimum FROM households WHERE id = ? RETURNING id")
-      .get(old).id;
-    db.prepare("INSERT INTO ai_calls (household_id, utc_day, purpose) SELECT ?, utc_day, purpose FROM ai_calls WHERE household_id = ? AND utc_day = ?").run(fresh, old, utcDayNow());
-    db.prepare("UPDATE invitations SET closed = 1 WHERE invited_by = ?").run(user.id);
-    db.prepare("UPDATE users SET household_id = ?, joined_at = 0 WHERE id = ?").run(fresh, user.id);
+      .get(user.household_id).id;
+    rehome(user, fresh, 0);
   }
 
   api.get("/household", (req, res) => {
@@ -752,7 +764,6 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   api.post("/household/invitations", async (req, res) => {
     const body = parse(z.object({ email }), req.body);
     if (!req.user.email_verified_at) throw new HttpError(403, "Confirm your email address before inviting someone.");
-    if (!mailByAddress.take(body.email)) throw new HttpError(429, "Too many emails to that address. Try again in 15 minutes.");
     const token = newToken();
     transaction(db, () => {
       const members = membersOf(req.household);
@@ -765,6 +776,8 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       db.prepare("DELETE FROM invitations WHERE invited_by = ? AND created_at <= ? AND (closed = 1 OR expires_at <= ?)").run(req.user.id, now() - DAY_MS, now());
       const recent = db.prepare("SELECT count(*) AS n FROM invitations WHERE invited_by = ? AND created_at > ?").get(req.user.id, now() - DAY_MS).n;
       if (recent >= LIMITS.invitationsPerDay) throw new HttpError(429, `You can send ${LIMITS.invitationsPerDay} invitations a day. Try again tomorrow.`);
+      // Counted last, so that an invitation refused above uses up nobody's emails.
+      if (!mailByAddress.take(body.email)) throw new HttpError(429, "Too many emails to that address. Try again in 15 minutes.");
       db.prepare("INSERT INTO invitations (token_hash, household_id, invited_by, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)").run(
         hashToken(token),
         req.household,
@@ -794,8 +807,9 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   });
 
   // What the person holding an invitation is shown before they answer it.
-  api.get("/invitations/:token", (req, res) => {
-    const invitation = invitationFor(req.params.token);
+  // The token travels in the body, as the other email links' tokens do.
+  api.post("/invitations/show", (req, res) => {
+    const invitation = invitationFor(req.body?.token);
     const count = (table) => db.prepare(`SELECT count(*) AS n FROM ${table} WHERE household_id = ?`).get(req.household).n;
     res.json({
       from: db.prepare("SELECT email FROM users WHERE id = ?").get(invitation.invited_by).email,
@@ -808,24 +822,18 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     });
   });
 
-  api.post("/invitations/:token/accept", (req, res) => {
+  api.post("/invitations/accept", (req, res) => {
     transaction(db, () => {
-      const invitation = invitationFor(req.params.token);
+      const invitation = invitationFor(req.body?.token);
       if (invitation.email !== req.user.email) {
         throw new HttpError(403, `That invitation was sent to ${invitation.email}. Sign in with that address to accept it.`);
       }
       db.prepare("UPDATE invitations SET closed = 1 WHERE id = ?").run(invitation.id);
       if (invitation.household_id === req.household) return;
       if (membersOf(invitation.household_id).length >= LIMITS.members) throw new HttpError(400, `A household is shared by at most ${LIMITS.members} people.`);
-      db.prepare("UPDATE invitations SET closed = 1 WHERE invited_by = ?").run(req.user.id);
+      rehome(req.user, invitation.household_id, now());
       // The link reached them at this address, which confirms it.
-      db.prepare("UPDATE users SET household_id = ?, joined_at = ?, email_verified_at = COALESCE(email_verified_at, datetime('now')) WHERE id = ?").run(
-        invitation.household_id,
-        now(),
-        req.user.id,
-      );
-      // What they had before goes with its last member.
-      db.prepare("DELETE FROM households WHERE id = ? AND NOT EXISTS (SELECT 1 FROM users WHERE household_id = ?)").run(req.household, req.household);
+      db.prepare("UPDATE users SET email_verified_at = COALESCE(email_verified_at, datetime('now')) WHERE id = ?").run(req.user.id);
     });
     res.json({ user: publicUser(db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id)) });
   });
@@ -841,7 +849,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   api.delete("/household/members/:id", (req, res) => {
     transaction(db, () => {
       const members = membersOf(req.household);
-      if (members[0].id !== req.user.id) throw new HttpError(403, "Only the person who started this household can remove someone.");
+      if (members[0].id !== req.user.id) throw new HttpError(403, "Only the person who has been in this household longest can remove someone.");
       const member = db.prepare("SELECT * FROM users WHERE id = ? AND household_id = ?").get(Number(req.params.id), req.household);
       if (!member || member.id === req.user.id) throw new HttpError(404, "That person does not share this household.");
       moveOut(member);

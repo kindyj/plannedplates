@@ -14,7 +14,7 @@ type List = { items: GroceryItem[]; extras: GroceryExtra[] };
 
 export default function GroceriesScreen() {
   const theme = useTheme();
-  const { user, week, weekStartsOn } = useSession();
+  const { user, week, weekStartsOn, refresh } = useSession();
   const [name, setName] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
   const [view, setView] = useState<'list' | 'orders'>('list');
@@ -25,6 +25,13 @@ export default function GroceriesScreen() {
 
   // Someone else may be ticking the same list in the shop: while the list is
   // on screen it is read again every few seconds.
+  // Someone may have joined since this device last asked.
+  useFocusEffect(
+    useCallback(() => {
+      refresh().catch(() => {});
+    }, [refresh]),
+  );
+
   useFocusEffect(
     useCallback(() => {
       if (!shared || view !== 'list') return;
@@ -72,12 +79,16 @@ export default function GroceriesScreen() {
     const text = name.trim();
     if (!text || !data) return;
     setName('');
+    saving.current += 1;
     try {
       const { extra } = await api<{ extra: GroceryExtra }>('POST', `/weeks/${week}/grocery/extras`, { name: text });
-      setData({ ...data, extras: [...data.extras, extra] });
+      // A read from before the item was added would leave it out; one that already has it is kept.
+      discard();
+      setData((list) => (list && !list.extras.some((e) => e.id === extra.id) ? { ...list, extras: [...list.extras, extra] } : list));
     } catch (err) {
       setProblem((err as Error).message);
     }
+    saving.current -= 1;
   }
 
   const left = data ? [...data.items, ...data.extras].filter((i) => !i.checked).length : 0;
