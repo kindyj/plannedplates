@@ -53,8 +53,8 @@ export default function SuggestScreen() {
           <Notice text="Nothing there makes a meal yet. Add a few more things you have and ask again." />
         ) : (
           <Body muted>
-            Pick a day for the ones you want in {weekLabel(week, weekStartsOn).toLowerCase()}. They are saved as recipes, and only what you still need goes
-            on the grocery list.
+            Pick a day for the ones you want in {weekLabel(week, weekStartsOn).toLowerCase()}. New ones are saved as recipes, and only what you still need
+            goes on the grocery list.
           </Body>
         )}
         {ideas.map((idea, i) => {
@@ -63,6 +63,7 @@ export default function SuggestScreen() {
           return (
             <Card key={`${i} ${idea.title}`}>
               <Body>{idea.title}</Body>
+              {idea.recipe_id != null && <Body muted>One of your recipes</Body>}
               <Body muted>Uses: {have.map((row) => row.name).join(', ') || 'nothing you listed'}</Body>
               <Body muted>{need.length > 0 ? `To buy: ${need.map(formatIngredient).join(', ')}` : 'Nothing to buy'}</Body>
               <Label>Day</Label>
@@ -101,7 +102,7 @@ export default function SuggestScreen() {
 
   return (
     <Screen>
-      <Body muted>List the food you already have. You get back only the meals it can make, with what each would still need.</Body>
+      <Body muted>List the food you already have. You get back only the meals it can make, your own recipes first where they fit, with what each would still need.</Body>
       <Field
         label="What do you have?"
         placeholder={'Frozen pizza\nChicken thighs, rice\nHalf a bag of spinach'}

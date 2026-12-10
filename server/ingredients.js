@@ -91,6 +91,49 @@ export function groceryKey(name, unit) {
   return `${words.map(singular).join(" ")}|${unit}`;
 }
 
+// Words that do not say which food a line names: amounts, how it is prepared,
+// and what every kitchen is taken to have.
+const NOT_A_FOOD = new Set(
+  [
+    ...UNITS.keys(),
+    ..."salt pepper oil water and the with for from half bag box jar bottle some few lot left leftover fresh frozen dried canned large small medium whole chopped diced sliced minced cooked raw boneless skinless ground".split(
+      " ",
+    ),
+  ].map(singular),
+);
+
+function foodWords(text) {
+  const words = text.toLowerCase().match(/\p{L}{3,}/gu) ?? [];
+  return words.map(singular).filter((word) => !NOT_A_FOOD.has(word));
+}
+
+// The saved recipes that use something the person listed as on hand, the ones
+// using the most of it first. A recipe is matched by the words of its
+// ingredients' names, so "chicken" finds "chicken thighs". Returns at most
+// `most` recipes whose titles and ingredient lines together fit in `room`
+// characters; a recipe too long to fit is passed over.
+export function recipesUsing(onHand, recipes, { most, room }) {
+  const have = new Set(foodWords(onHand));
+  const ranked = recipes
+    .map((recipe) => {
+      const used = recipe.ingredients.filter((row) => foodWords(row.name).some((word) => have.has(word))).length;
+      return { recipe, used, share: used / recipe.ingredients.length };
+    })
+    .filter((match) => match.used > 0)
+    .sort((a, b) => b.used - a.used || b.share - a.share);
+
+  const chosen = [];
+  let left = room;
+  for (const { recipe } of ranked) {
+    if (chosen.length === most) break;
+    const size = recipe.title.length + recipe.ingredients.reduce((sum, row) => sum + ingredientLabel(row).length, 0);
+    if (size > left) continue;
+    left -= size;
+    chosen.push(recipe);
+  }
+  return chosen;
+}
+
 // Combines the ingredients of every planned recipe into one list. Lines with
 // the same name and unit are added together; a line with no quantity keeps the
 // item on the list without a number.

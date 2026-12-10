@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 import { createApp, LIMITS, TITLES_SQL } from "../server/app.js";
 import { buildOrders } from "../server/batches.js";
+import { recipesUsing } from "../server/ingredients.js";
 import { tidy, tidyPrices } from "../server/suggest.js";
 import { openDb } from "../server/db.js";
 
@@ -28,19 +29,32 @@ before(async () => {
   const app = createApp({
     db,
     mailer: { send: async (mail) => void sent.push(mail) },
-    // One dinner for each line typed as on hand, each needing a lime bought.
+    // Each saved recipe it is given, under another title and with only the
+    // ingredients typed as on hand, then one dinner for each line typed, each
+    // needing a lime bought.
     suggest: async (input) => {
       suggestCalls.push(input);
+      const typed = input.onHand.split("\n");
       return {
-        ideas: input.onHand.split("\n").map((item) => ({
-          title: `${item} soup`,
-          servings: 4,
-          ingredients: [
-            { quantity: 1, unit: "cup", name: item, section: "pantry", on_hand: true },
-            { quantity: 2, unit: "", name: "limes", section: "produce", on_hand: false },
-          ],
-          steps: ["Simmer."],
-        })),
+        ideas: [
+          ...input.saved.map((recipe, i) => ({
+            saved: i + 1,
+            title: "Not the saved title",
+            servings: 99,
+            ingredients: recipe.ingredients.filter((row) => typed.includes(row.name)).map((row) => ({ ...row, on_hand: true })),
+            steps: [],
+          })),
+          ...typed.map((item) => ({
+            saved: null,
+            title: `${item} soup`,
+            servings: 4,
+            ingredients: [
+              { quantity: 1, unit: "cup", name: item, section: "pantry", on_hand: true },
+              { quantity: 2, unit: "", name: "limes", section: "produce", on_hand: false },
+            ],
+            steps: ["Simmer."],
+          })),
+        ],
         usage: { input_tokens: 10, output_tokens: 20 },
       };
     },
@@ -217,6 +231,10 @@ test("one household cannot read or change another's recipes and plan", async () 
   const theirs = (await call("POST", "/recipes", { token: other.token, body: { title: "Theirs" } })).body.recipe;
   assert.equal((await call("PUT", `/plan/${entry.id}/recipe`, { token: other.token, body: { recipe_id: theirs.id } })).status, 404);
   assert.equal((await call("PUT", `/plan/${entry.id}/recipe`, { token: owner.token, body: { recipe_id: theirs.id } })).status, 404);
+
+  const meal = { date: "2026-12-09", slot: "dinner", recipe_id: recipe.id, title: "Mine", ingredients: [], steps: [] };
+  assert.equal((await call("POST", "/plan/accept", { token: other.token, body: { week: "2026-12-07", meals: [meal] } })).status, 404);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07", { token: other.token })).body.entries, []);
 });
 
 test("a week holds typed meals and recipes, and a renamed recipe renames its planned meals", async () => {
@@ -466,6 +484,48 @@ test("a suggested dinner placed on a day is planned as already had, and only wha
   assert.equal((await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras.length, LIMITS.extrasPerWeek);
 });
 
+test("a saved recipe that uses what is on hand is suggested as it was saved, and planned without a copy", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  const save = async (title, ingredients_text) => (await call("POST", "/recipes", { token, body: { title, servings: 2, ingredients_text } })).body.recipe;
+  const dal = await save("Dal", "1 cup lentils\n2 limes\nsalt");
+  await save("Pancakes", "2 cups flour\n1 cup milk\nsalt");
+  const stranger = await signUp();
+  await call("POST", "/recipes", { token: stranger.token, body: { title: "Their lentils", ingredients_text: "1 cup lentils" } });
+
+  const asked = await call("POST", "/weeks/2026-12-07/suggest", { token, body: { on_hand: "lentils\nsalt" } });
+  assert.deepEqual(suggestCalls.at(-1).saved.map((r) => r.title), ["Dal"], "only the household's recipes that use what is on hand, and not for the salt");
+  const [idea, ...others] = asked.body.ideas;
+  assert.deepEqual([idea.recipe_id, idea.title, idea.servings], [dal.id, "Dal", 2]);
+  assert.deepEqual(idea.ingredients.map((row) => [row.quantity, row.unit, row.name, row.on_hand]), [[1, "cup", "lentils", true], [2, "", "limes", false], [null, "", "salt", true]]);
+  assert.deepEqual(others.map((o) => [o.recipe_id, o.title]), [[null, "lentils soup"], [null, "salt soup"]]);
+
+  const accepted = await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [{ ...idea, date: "2026-12-09", slot: "dinner" }] } });
+  assert.equal(accepted.status, 201);
+  assert.deepEqual(accepted.body.entries.map((e) => [e.recipe_id, e.title, e.have]), [[dal.id, "Dal", true]]);
+  assert.deepEqual((await call("GET", "/recipes", { token })).body.recipes.map((r) => r.title), ["Dal", "Pancakes"], "no copy is saved");
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras.map((e) => e.name), ["2 limes"]);
+});
+
+test("saved recipes are matched to what is on hand by the food they name", () => {
+  const recipe = (id, title, ...names) => ({ id, title, ingredients: names.map((name) => ({ quantity: 1, unit: "lb", name })) });
+  const recipes = [
+    recipe(1, "Toast", "bread", "butter"),
+    recipe(2, "Chicken and rice", "Chicken thighs", "rice", "onion", "salt"),
+    recipe(3, "Roast chicken", "whole chicken", "lemon"),
+    recipe(4, "Fried rice", "cooked rice", "eggs", "chicken"),
+    recipe(5, "Brine", "salt", "water"),
+  ];
+  const using = (onHand, limits = { most: 10, room: 1000 }) => recipesUsing(onHand, recipes, limits).map((r) => r.id);
+
+  assert.deepEqual(using("2 lb chicken, a bag of rice\nsalt, water"), [4, 2, 3], "most used first, then the larger share of the recipe");
+  assert.deepEqual(using("1 lb of ground beef"), [], "an amount or a description is not a food");
+  assert.deepEqual(using("chicken, rice", { most: 2, room: 1000 }), [4, 2]);
+  const size = (r) => r.title.length + r.ingredients.reduce((n, row) => n + `1 lb ${row.name}`.length, 0);
+  assert.deepEqual(using("chicken, rice", { most: 10, room: size(recipes[3]) + size(recipes[2]) }), [4, 3], "one that does not fit is passed over");
+});
+
 test("deleting an account needs the password and takes the household's data with it", async () => {
   const person = await signUp();
   const { token } = person;
@@ -521,7 +581,7 @@ test("behind a proxy, attempts are counted by the visitor the proxy names", asyn
 
 test("a suggested meal is fitted to what a recipe may hold", () => {
   const row = (over) => ({ quantity: 1, unit: "cup", name: "rice", section: "pantry", on_hand: true, ...over });
-  const idea = (over) => ({ title: "Rice", servings: 4, ingredients: [row()], steps: ["Cook."], ...over });
+  const idea = (over) => ({ saved: null, title: "Rice", servings: 4, ingredients: [row()], steps: ["Cook."], ...over });
   const out = tidy(
     [
       idea({ title: "x".repeat(300), servings: 0, ingredients: [row({ quantity: 0 }), row({ unit: "u".repeat(40) }), row({ name: "  " })], steps: ["", "Cook."] }),

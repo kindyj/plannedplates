@@ -31,22 +31,32 @@ const mailer = createMailer({
 });
 
 // Canned ideas, so the suggestion screens can be tried with no key or spend:
-// one meal for each thing typed, each needing one thing bought.
-const fakeSuggest = async ({ onHand, most }) => ({
-  ideas: onHand
-    .split(/[\n,]+/)
-    .map((item) => item.trim())
-    .filter(Boolean)
-    .slice(0, most)
-    .map((item) => ({
-      title: item[0].toUpperCase() + item.slice(1),
+// each saved recipe that uses something typed, as if all of it were on hand,
+// then one meal for each thing typed, each needing one thing bought.
+const fakeSuggest = async ({ onHand, saved, most }) => ({
+  ideas: [
+    ...saved.map((recipe, i) => ({
+      saved: i + 1,
+      title: recipe.title,
       servings: 4,
-      ingredients: [
-        { quantity: null, unit: "", name: item, section: "other", on_hand: true },
-        { quantity: 1, unit: "", name: "lemon", section: "produce", on_hand: false },
-      ],
-      steps: ["Cook it.", "Squeeze the lemon over it."],
+      ingredients: recipe.ingredients.map((row) => ({ ...row, on_hand: true })),
+      steps: [],
     })),
+    ...onHand
+      .split(/[\n,]+/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .map((item) => ({
+        saved: null,
+        title: item[0].toUpperCase() + item.slice(1),
+        servings: 4,
+        ingredients: [
+          { quantity: null, unit: "", name: item, section: "other", on_hand: true },
+          { quantity: 1, unit: "", name: "lemon", section: "produce", on_hand: false },
+        ],
+        steps: ["Cook it.", "Squeeze the lemon over it."],
+      })),
+  ].slice(0, most),
   usage: { input_tokens: 0, output_tokens: 0 },
 });
 
