@@ -14,7 +14,7 @@ Weekly meal planner for phones: a week's plan, a recipe library, a grocery list 
 
 - `server/index.js` reads the environment and starts the server. `server/app.js` holds every route and `LIMITS`. `server/db.js` is the schema. `server/auth.js` is password hashing and tokens. `server/throttle.js` slows password guessing. `server/ingredients.js` reads typed ingredient lines and builds the grocery list; it touches neither the clock nor the database. `server/suggest.js` is the only file that talks to Claude. `server/mail.js` is the only file that talks to Resend. `server/dates.js` is date arithmetic.
 - `client/src/app/` holds the screens (Expo Router: one file per route). `(tabs)/` holds the four tabs. `client/src/lib/api.ts` is the only place the app calls the server. `client/src/lib/session.tsx` holds who is signed in and the week on screen. `client/src/components/ui.tsx` holds the shared controls.
-- `docs/hosting.md` is how the site is hosted and deployed (Azure behind Cloudflare). Read it before touching Azure, DNS, an app setting or a deploy. `scripts/deploy.sh` deploys; `azure/origin-access.json` is the rule that only Cloudflare reaches the app.
+- `docs/hosting.md` is how the site is hosted and deployed (Azure behind Cloudflare). Read it before touching Azure, DNS, an app setting or a deploy. `scripts/deploy.sh` deploys; `scripts/set-key.ps1` puts an API key on the host; `azure/origin-access.json` is the rule that only Cloudflare reaches the app.
 - `test/api.test.js` drives the real HTTP API against an in-memory database with email and Claude replaced by stand-ins.
 
 ## Commands
