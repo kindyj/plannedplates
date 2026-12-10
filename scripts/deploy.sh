@@ -22,7 +22,9 @@ npm test
 
 # The zip is HEAD plus client/dist, which git ignores. Azure runs npm install
 # for the root package.json itself.
-zip="$(mktemp -d)/app.zip"
+# cygpath: with MSYS_NO_PATHCONV set, git and az (Windows programs) would be
+# handed /tmp/... as it stands and look for C:\tmp.
+zip="$(cygpath -m "$(mktemp -d)")/app.zip"
 extra=()
 while IFS= read -r file; do
   extra+=("--prefix=$(dirname "$file")/" "--add-file=$file")
