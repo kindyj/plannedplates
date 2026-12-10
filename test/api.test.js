@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 import { createApp, LIMITS, TITLES_SQL } from "../server/app.js";
+import { tidy } from "../server/suggest.js";
 import { openDb } from "../server/db.js";
 
 // Drives the real HTTP API against an in-memory database, with email and the
@@ -23,14 +24,17 @@ before(async () => {
   const app = createApp({
     db,
     mailer: { send: async (mail) => void sent.push(mail) },
+    // One dinner for each line typed as on hand, each needing a lime bought.
     suggest: async (input) => {
       suggestCalls.push(input);
       return {
-        meals: input.openSlots.map((slot) => ({
-          ...slot,
-          title: "Lentil soup",
+        ideas: input.onHand.split("\n").map((item) => ({
+          title: `${item} soup`,
           servings: 4,
-          ingredients: [{ quantity: 1, unit: "cup", name: "lentils", section: "pantry" }],
+          ingredients: [
+            { quantity: 1, unit: "cup", name: item, section: "pantry", on_hand: true },
+            { quantity: 2, unit: "", name: "limes", section: "produce", on_hand: false },
+          ],
           steps: ["Simmer."],
         })),
         usage: { input_tokens: 10, output_tokens: 20 },
@@ -380,35 +384,73 @@ test("a database from the first version gains the plan's new columns when it is 
   rmSync(dir, { recursive: true });
 });
 
-test("meal suggestions need a confirmed email, stay inside the week and stop at the daily cap", async () => {
+test("suggestions come from what is on hand, need a confirmed email and stop at the daily cap", async () => {
   const person = await signUp();
   const { token } = person;
-  const ask = (slots) => call("POST", "/weeks/2026-12-07/suggest", { token, body: { slots, preferences: "vegetarian" } });
-  const monday = [{ date: "2026-12-07", slot: "dinner" }];
+  const ask = (on_hand) => call("POST", "/weeks/2026-12-07/suggest", { token, body: { on_hand } });
 
-  assert.equal((await ask(monday)).status, 403);
+  assert.equal((await ask("lentils")).status, 403);
   await verify(person);
-  assert.equal((await ask([{ date: "2026-12-20", slot: "dinner" }])).status, 400);
+  assert.equal((await ask("")).status, 400);
 
   await call("POST", "/plan", { token, body: { date: "2026-12-08", slot: "dinner", title: "Chili" } });
-  const first = await ask(monday);
+  const first = await ask("lentils\nrice");
   assert.equal(first.status, 200);
-  assert.equal(first.body.meals[0].title, "Lentil soup");
+  assert.deepEqual(first.body.ideas.map((idea) => idea.title), ["lentils soup", "rice soup"]);
   const input = suggestCalls.at(-1);
-  assert.equal(input.preferences, "vegetarian");
+  assert.equal(input.onHand, "lentils\nrice");
+  assert.equal(input.most, LIMITS.ideasPerCall);
   assert.deepEqual(input.planned.map((p) => p.title), ["Chili"]);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07", { token })).body.entries.map((e) => e.title), ["Chili"], "nothing is planned by asking");
 
-  for (let i = 1; i < LIMITS.aiCallsPerDay; i++) assert.equal((await ask(monday)).status, 200);
-  assert.equal((await ask(monday)).status, 429);
+  for (let i = 1; i < LIMITS.aiCallsPerDay; i++) assert.equal((await ask("lentils")).status, 200);
+  assert.equal((await ask("lentils")).status, 429);
   clock += 24 * 60 * 60 * 1000;
-  assert.equal((await ask(monday)).status, 200);
+  assert.equal((await ask("lentils")).status, 200);
+});
 
-  const accepted = await call("POST", "/plan/accept", { token, body: { meals: first.body.meals } });
+test("a suggested dinner placed on a day is planned as already had, and only what is missing is listed to buy", async () => {
+  const { token } = await signUp();
+  const idea = {
+    title: "Lentil soup",
+    servings: 4,
+    ingredients: [
+      { quantity: 1, unit: "cup", name: "lentils", section: "pantry", on_hand: true },
+      { quantity: 2, unit: "", name: "limes", section: "produce", on_hand: false },
+    ],
+    steps: ["Simmer."],
+  };
+  const place = (meals, week = "2026-12-07") => call("POST", "/plan/accept", { token, body: { week, meals } });
+
+  assert.equal((await place([{ ...idea, date: "2026-12-20", slot: "dinner" }])).status, 400, "the day must be in the week");
+  const accepted = await place([{ ...idea, date: "2026-12-09", slot: "dinner" }]);
   assert.equal(accepted.status, 201);
+  assert.deepEqual(accepted.body.entries.map((e) => [e.title, e.date, e.have]), [["Lentil soup", "2026-12-09", true]]);
+
   const recipes = (await call("GET", "/recipes", { token })).body.recipes;
   assert.deepEqual(recipes.map((r) => r.title), ["Lentil soup"]);
-  const grocery = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body.items;
-  assert.deepEqual(grocery.map((i) => [i.quantity, i.unit, i.name]), [[null, "", "Chili"], [1, "cup", "lentils"]]);
+  const grocery = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body;
+  assert.deepEqual(grocery.items, [], "what is on hand is not listed");
+  assert.deepEqual(grocery.extras.map((e) => [e.name, e.checked]), [["2 limes", false]]);
+
+  // Two meals placed on a day with room for one: neither is saved, nor anything to buy.
+  for (let n = 0; n < LIMITS.entriesPerDay - 1; n++) {
+    await call("POST", "/plan", { token, body: { date: "2026-12-10", slot: "snack", title: `Snack ${n}` } });
+  }
+  const twoOnAFullDay = await place([{ ...idea, date: "2026-12-10", slot: "lunch" }, { ...idea, date: "2026-12-10", slot: "dinner" }]);
+  assert.equal(twoOnAFullDay.status, 400);
+  assert.equal((await call("GET", "/recipes", { token })).body.recipes.length, 1);
+  assert.equal((await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras.length, 1);
+  assert.equal((await call("GET", "/weeks/2026-12-07", { token })).body.entries.length, LIMITS.entriesPerDay);
+
+  // The week's list of added items is a limit on the total, counting what is there.
+  const buy = (n) => Array.from({ length: n }, () => ({ quantity: null, unit: "", name: "thing", on_hand: false }));
+  const room = LIMITS.extrasPerWeek - 1;
+  const over = await place([{ ...idea, ingredients: buy(100), date: "2026-12-11", slot: "dinner" }, { ...idea, ingredients: buy(room - 99), date: "2026-12-12", slot: "dinner" }]);
+  assert.equal(over.status, 400);
+  const exact = await place([{ ...idea, ingredients: buy(100), date: "2026-12-11", slot: "dinner" }, { ...idea, ingredients: buy(room - 100), date: "2026-12-12", slot: "dinner" }]);
+  assert.equal(exact.status, 201);
+  assert.equal((await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras.length, LIMITS.extrasPerWeek);
 });
 
 test("deleting an account needs the password and takes the household's data with it", async () => {
@@ -462,4 +504,22 @@ test("behind a proxy, attempts are counted by the visitor the proxy names", asyn
   } finally {
     proxied.close();
   }
+});
+
+test("a suggested meal is fitted to what a recipe may hold", () => {
+  const row = (over) => ({ quantity: 1, unit: "cup", name: "rice", section: "pantry", on_hand: true, ...over });
+  const idea = (over) => ({ title: "Rice", servings: 4, ingredients: [row()], steps: ["Cook."], ...over });
+  const out = tidy(
+    [
+      idea({ title: "x".repeat(300), servings: 0, ingredients: [row({ quantity: 0 }), row({ unit: "u".repeat(40) }), row({ name: "  " })], steps: ["", "Cook."] }),
+      idea({ title: " " }),
+      idea(),
+      idea({ title: "Third" }),
+    ],
+    2,
+  );
+  assert.deepEqual(out.map((i) => i.title.length), [120, 4]);
+  assert.equal(out[0].servings, 4);
+  assert.deepEqual(out[0].ingredients.map((r) => [r.quantity, r.unit.length, r.name]), [[null, 3, "rice"], [1, 20, "rice"]]);
+  assert.deepEqual(out[0].steps, ["Cook."]);
 });

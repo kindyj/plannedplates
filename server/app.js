@@ -5,7 +5,7 @@ import { z } from "zod";
 import { bearerToken, hashPassword, hashToken, newToken, SESSION_DAYS, verifyPassword } from "./auth.js";
 import { addDays, daysBetween, isDate, weekDates, weekdayName } from "./dates.js";
 import { transaction } from "./db.js";
-import { buildGroceryList, guessSection, parseIngredients, SECTIONS } from "./ingredients.js";
+import { buildGroceryList, guessSection, ingredientLabel, parseIngredients, SECTIONS } from "./ingredients.js";
 import { AiError, SLOTS } from "./suggest.js";
 import { createThrottle } from "./throttle.js";
 
@@ -16,7 +16,8 @@ export const LIMITS = {
   entriesPerDay: 12,
   extrasPerWeek: 200,
   aiCallsPerDay: 5,
-  aiSlotsPerCall: 14,
+  // The most meals one suggestion call returns, and one accept saves.
+  ideasPerCall: 7,
   // How many of a household's newest typed meals are searched for names to offer again.
   titlesLookedBack: 1000,
 };
@@ -505,10 +506,13 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     res.json({ start, entries: entriesBetween(req.household, start, addDays(start, 6)) });
   });
 
-  // Saves meal suggestions the person accepted: each becomes a recipe and a
-  // planned meal, all or none.
+  // Saves the suggested meals the person placed on days, all or none. Each
+  // becomes a recipe and a planned meal marked as already had, because it was
+  // suggested from food on hand; the ingredients that were not on hand go on
+  // the week's grocery list as added items.
   api.post("/plan/accept", (req, res) => {
     const Accepted = z.object({
+      week: date,
       meals: z
         .array(
           z.object({
@@ -516,22 +520,34 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
             slot: z.enum(SLOTS),
             title: text(120).min(1),
             servings: z.number().int().min(1).max(100).nullable().default(null),
-            ingredients: z.array(Ingredient).max(LIMITS.ingredientsPerRecipe),
+            ingredients: z.array(Ingredient.extend({ on_hand: z.boolean().default(false) })).max(LIMITS.ingredientsPerRecipe),
             steps: z.array(text(1000)).max(50),
           }),
         )
         .min(1)
-        .max(LIMITS.aiSlotsPerCall),
+        .max(LIMITS.ideasPerCall),
     });
-    const { meals } = parse(Accepted, req.body);
-    const entries = transaction(db, () =>
-      meals.map((meal) => {
+    const { week, meals } = parse(Accepted, req.body);
+    const days = weekDates(week);
+    if (meals.some((meal) => !days.includes(meal.date))) throw new HttpError(400, "Those days are not in this week.");
+    const toBuy = meals.flatMap((meal) => meal.ingredients.filter((row) => !row.on_hand).map((row) => ingredientLabel(row).slice(0, 120)));
+
+    const entries = transaction(db, () => {
+      const extras = db
+        .prepare("SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND week_start = ?")
+        .get(req.household, week).n;
+      if (extras + toBuy.length > LIMITS.extrasPerWeek) {
+        throw new HttpError(400, `A week's list holds at most ${LIMITS.extrasPerWeek} added items.`);
+      }
+      const addExtra = db.prepare("INSERT INTO grocery_extras (household_id, week_start, name) VALUES (?, ?, ?)");
+      for (const name of toBuy) addExtra.run(req.household, week, name);
+      return meals.map((meal) => {
         const recipe = { title: meal.title, servings: meal.servings, steps: meal.steps.join("\n"), notes: "", favorite: false };
         const rows = meal.ingredients.map((row) => ({ ...row, section: row.section ?? guessSection(row.name) }));
         const recipeId = writeRecipe(req.household, recipe, rows);
-        return addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: recipeId, title: meal.title, note: "" });
-      }),
-    );
+        return addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: recipeId, title: meal.title, note: "", have: true });
+      });
+    });
     res.status(201).json({ entries });
   });
 
@@ -632,17 +648,9 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
 
   api.post("/weeks/:start/suggest", async (req, res) => {
     const start = weekStart(req);
-    const body = parse(
-      z.object({
-        slots: z.array(z.object({ date, slot: z.enum(SLOTS) })).min(1).max(LIMITS.aiSlotsPerCall),
-        preferences: text(1000).default(""),
-      }),
-      req.body,
-    );
+    const body = parse(z.object({ on_hand: text(2000).min(1) }), req.body);
     if (!suggest) throw new HttpError(503, "Meal suggestions are not set up on this server.");
     if (!req.user.email_verified_at) throw new HttpError(403, "Confirm your email address to use meal suggestions.");
-    const days = weekDates(start);
-    if (body.slots.some((s) => !days.includes(s.date))) throw new HttpError(400, "Those days are not in this week.");
 
     // The call is counted before it is made, so calls made at the same moment
     // cannot all slip under the cap.
@@ -663,13 +671,13 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
       .all(req.household)
       .map((r) => r.title);
     try {
-      const { meals, usage } = await suggest({ openSlots: body.slots, planned, favorites, preferences: body.preferences });
+      const { ideas, usage } = await suggest({ onHand: body.on_hand, planned, favorites, most: LIMITS.ideasPerCall });
       db.prepare("UPDATE ai_calls SET input_tokens = ?, output_tokens = ? WHERE id = ?").run(
         usage.input_tokens,
         usage.output_tokens,
         call.id,
       );
-      res.json({ meals });
+      res.json({ ideas });
     } catch (err) {
       if (err instanceof AiError) throw new HttpError(502, err.message);
       throw err;

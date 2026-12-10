@@ -81,6 +81,11 @@ export function parseIngredients(text) {
   return text.split(/\r?\n/).map(parseIngredientLine).filter(Boolean);
 }
 
+// One ingredient as a person would write it on a list: "1.5 cup rice", "salt".
+export function ingredientLabel({ quantity, unit, name }) {
+  return [quantity == null ? "" : String(Math.round(quantity * 100) / 100), unit, name].filter(Boolean).join(" ");
+}
+
 export function groceryKey(name, unit) {
   const words = name.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
   return `${words.map(singular).join(" ")}|${unit}`;

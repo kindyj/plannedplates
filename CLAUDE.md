@@ -30,6 +30,7 @@ Weekly meal planner for phones: a week's plan, a recipe library, a grocery list 
 - **A new table that holds a household's data follows `households` or `users` by `ON DELETE CASCADE`.** A test fails otherwise. Deleting an account must take everything with it (Apple requires in-app account deletion).
 - **Sign-in is a bearer token, never a cookie.** The iPhone app and the website use the same routes. Only the token's hash is stored.
 - **A day is the device's local date,** sent as `YYYY-MM-DD`. The server never decides what day it is for a plan; the one exception is the daily cap on suggestions, counted by UTC day.
+- **Suggestions start from what the person has on hand and return only the meals it can make,** however few, with no day or meal of the day; nothing is planned until the person places one. A suggested meal is planned as already had, and what it still needs goes on the week's list as added items.
 - **A Claude call goes through `server/suggest.js`, is counted in `ai_calls` before it is made, and needs a confirmed email.** Open sign-up means anyone can spend the API key.
 - **A column added to a table that already exists goes in `ADDED_COLUMNS` in `server/db.js`,** not in `SCHEMA`. `CREATE TABLE IF NOT EXISTS` leaves the live database's table as it is, so a column written only into `SCHEMA` exists in tests and is missing on the host.
 - **A transaction is one synchronous call** (`transaction()` in `server/db.js`), never held open across an `await`.
@@ -63,4 +64,4 @@ This repository is public, and so is everything attached to it: issues, pull req
 ## Not yet true
 
 - The iPhone build has never been run: only the website has been tried (in a desktop browser at phone size). Native-only code (`app-tabs.tsx`, secure storage) is type-checked and nothing more.
-- No real email or real Claude call has been made.
+- Real email works on the live site (confirmed 2026-12-10). The prompt that suggests meals from what is on hand (`server/suggest.js`) has not been run against the real API: tests and the local stand-in never call Claude.

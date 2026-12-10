@@ -30,19 +30,23 @@ const mailer = createMailer({
   fakeDir: env.FAKE_MAIL === "1" ? join(dataDir, "fake-mail") : null,
 });
 
-// A canned week, so the suggestion screens can be tried with no key or spend.
-const fakeSuggest = async ({ openSlots }) => ({
-  meals: openSlots.map((slot, i) => ({
-    ...slot,
-    title: ["Sheet-pan chicken fajitas", "Tomato basil pasta", "Black bean tacos"][i % 3],
-    servings: 4,
-    ingredients: [
-      { quantity: 2, unit: "", name: "bell peppers", section: "produce" },
-      { quantity: 1, unit: "", name: "onion", section: "produce" },
-      { quantity: 1, unit: "tbsp", name: "olive oil", section: "pantry" },
-    ],
-    steps: ["Heat the oven to 425°F.", "Slice the vegetables.", "Roast for 20 minutes."],
-  })),
+// Canned ideas, so the suggestion screens can be tried with no key or spend:
+// one meal for each thing typed, each needing one thing bought.
+const fakeSuggest = async ({ onHand, most }) => ({
+  ideas: onHand
+    .split(/[\n,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .slice(0, most)
+    .map((item) => ({
+      title: item[0].toUpperCase() + item.slice(1),
+      servings: 4,
+      ingredients: [
+        { quantity: null, unit: "", name: item, section: "other", on_hand: true },
+        { quantity: 1, unit: "", name: "lemon", section: "produce", on_hand: false },
+      ],
+      steps: ["Cook it.", "Squeeze the lemon over it."],
+    })),
   usage: { input_tokens: 0, output_tokens: 0 },
 });
 
