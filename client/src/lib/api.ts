@@ -59,8 +59,10 @@ export type Orders = {
 // A meal that can be made from what is on hand. It has no day or meal of the
 // day until the person places it.
 export type Idea = {
+  // The saved recipe this meal is, or null for a new one.
+  recipe_id: number | null;
   title: string;
-  servings: number;
+  servings: number | null;
   ingredients: (Ingredient & { on_hand: boolean })[];
   steps: string[];
 };

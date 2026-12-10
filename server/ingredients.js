@@ -91,6 +91,69 @@ export function groceryKey(name, unit) {
   return `${words.map(singular).join(" ")}|${unit}`;
 }
 
+// Words that do not say which food a line names: amounts and how it is
+// prepared.
+const NOT_A_FOOD = new Set(
+  [
+    ...UNITS.keys(),
+    ..."and the with for from half bag box jar bottle some few lot left leftover fresh frozen dried canned large small medium whole chopped diced sliced minced cooked raw boneless skinless ground".split(
+      " ",
+    ),
+  ].map(singular),
+);
+// What every kitchen is taken to have, and the words that only say which kind:
+// "olive oil" and "black pepper" are staples, "bell pepper" and "olives" are food.
+const STAPLES = new Set(["salt", "pepper", "oil", "water"]);
+const STAPLE_KINDS = new Set(["kosher", "sea", "table", "black", "white", "olive", "vegetable", "canola", "cooking"]);
+// A color tells two foods apart but does not name one: "black beans" should
+// not find "black olives".
+const COLORS = new Set(["black", "white", "red", "green", "yellow"]);
+
+// The words of one item that name its food. None for a staple, which is
+// told by the word as written: "pepper" is the spice, "peppers" are food.
+function foodWords(item) {
+  const words = (item.toLowerCase().match(/\p{L}{3,}/gu) ?? []).filter((word) => !NOT_A_FOOD.has(singular(word)));
+  const staple = words.some((word) => STAPLES.has(word)) && words.every((word) => STAPLES.has(word) || STAPLE_KINDS.has(word));
+  return staple ? [] : words.map(singular).filter((word) => !COLORS.has(word));
+}
+
+// The ids of the recipes that use something the person listed as on hand,
+// those with the largest share of their food on hand first. Each recipe is its
+// `id` and the `names` of its ingredients, matched by the words of the names,
+// so "chicken" finds "chicken thighs". Staples count neither for nor against.
+export function recipesUsing(onHand, recipes) {
+  const have = new Set(onHand.split(/[\n,;]+/).flatMap(foodWords));
+  return recipes
+    .map((recipe) => {
+      const foods = recipe.names.map(foodWords).filter((words) => words.length > 0);
+      const used = foods.filter((words) => words.some((word) => have.has(word))).length;
+      return { id: recipe.id, used, share: used / foods.length };
+    })
+    .filter((match) => match.used > 0)
+    .sort((a, b) => b.share - a.share || b.used - a.used)
+    .map((match) => match.id);
+}
+
+// A saved recipe as the meal planner is shown it, its ingredients numbered.
+export function savedRecipeText(recipe, number) {
+  const rows = recipe.ingredients.map((row, i) => `${i + 1}. ${ingredientLabel(row)}`);
+  return [`Recipe ${number}: ${recipe.title}`, ...(rows.length > 0 ? rows : ["(no ingredients listed)"])].join("\n");
+}
+
+// The recipes, in the order given, whose text together fits in `room`
+// characters. One too long to fit is passed over.
+export function recipesThatFit(recipes, room) {
+  const chosen = [];
+  let left = room;
+  for (const recipe of recipes) {
+    const size = savedRecipeText(recipe, recipes.length).length;
+    if (size > left) continue;
+    left -= size;
+    chosen.push(recipe);
+  }
+  return chosen;
+}
+
 // Combines the ingredients of every planned recipe into one list. Lines with
 // the same name and unit are added together; a line with no quantity keeps the
 // item on the list without a number.

@@ -32,7 +32,13 @@ export default function SuggestScreen() {
   }
 
   const place = (index: number, change: Partial<Place>) => setPlaces(places.map((p, i) => (i === index ? { ...p, ...change } : p)));
-  const placed = (ideas ?? []).flatMap((idea, i) => (places[i]?.date ? [{ ...idea, date: places[i].date, slot: places[i].slot }] : []));
+  // A recipe the household already keeps is placed by its id, with what is on hand for it.
+  const placed = (ideas ?? []).flatMap((idea, i): object[] => {
+    const { date, slot } = places[i] ?? {};
+    if (!date) return [];
+    if (idea.recipe_id == null) return [{ ...idea, date, slot }];
+    return [{ date, slot, recipe_id: idea.recipe_id, have: idea.ingredients.filter((row) => row.on_hand).map((row) => row.name) }];
+  });
 
   async function accept() {
     setBusy(true);
@@ -53,8 +59,8 @@ export default function SuggestScreen() {
           <Notice text="Nothing there makes a meal yet. Add a few more things you have and ask again." />
         ) : (
           <Body muted>
-            Pick a day for the ones you want in {weekLabel(week, weekStartsOn).toLowerCase()}. They are saved as recipes, and only what you still need goes
-            on the grocery list.
+            Pick a day for the ones you want in {weekLabel(week, weekStartsOn).toLowerCase()}. New ones are saved as recipes, and only what you still need
+            goes on the grocery list.
           </Body>
         )}
         {ideas.map((idea, i) => {
@@ -63,8 +69,13 @@ export default function SuggestScreen() {
           return (
             <Card key={`${i} ${idea.title}`}>
               <Body>{idea.title}</Body>
-              <Body muted>Uses: {have.map((row) => row.name).join(', ') || 'nothing you listed'}</Body>
-              <Body muted>{need.length > 0 ? `To buy: ${need.map(formatIngredient).join(', ')}` : 'Nothing to buy'}</Body>
+              {idea.recipe_id != null && <Body muted>One of your recipes</Body>}
+              {idea.ingredients.length > 0 && (
+                <>
+                  <Body muted>Uses: {have.map((row) => row.name).join(', ') || 'nothing you listed'}</Body>
+                  <Body muted>{need.length > 0 ? `To buy: ${need.map(formatIngredient).join(', ')}` : 'Nothing to buy'}</Body>
+                </>
+              )}
               <Label>Day</Label>
               <View style={ui.wrap}>
                 {weekDates(week).map((date) => (
@@ -101,7 +112,7 @@ export default function SuggestScreen() {
 
   return (
     <Screen>
-      <Body muted>List the food you already have. You get back only the meals it can make, with what each would still need.</Body>
+      <Body muted>List the food you already have. You get back only the meals it can make, your own recipes first where they fit, with what each would still need.</Body>
       <Field
         label="What do you have?"
         placeholder={'Frozen pizza\nChicken thighs, rice\nHalf a bag of spinach'}
