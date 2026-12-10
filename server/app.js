@@ -1,0 +1,615 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import express from "express";
+import { z } from "zod";
+import { bearerToken, hashPassword, hashToken, newToken, SESSION_DAYS, verifyPassword } from "./auth.js";
+import { addDays, daysBetween, isDate, weekDates } from "./dates.js";
+import { transaction } from "./db.js";
+import { buildGroceryList, guessSection, parseIngredients, SECTIONS } from "./ingredients.js";
+import { AiError, SLOTS } from "./suggest.js";
+import { createThrottle } from "./throttle.js";
+
+// The same for everyone, with no environment setting.
+export const LIMITS = {
+  recipes: 1000,
+  ingredientsPerRecipe: 100,
+  entriesPerDay: 12,
+  extrasPerWeek: 200,
+  aiCallsPerDay: 5,
+  aiSlotsPerCall: 14,
+};
+
+const VERIFY_HOURS = 48;
+const RESET_HOURS = 1;
+const MINUTES_15 = 15 * 60 * 1000;
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const text = (max) => z.string().trim().max(max);
+const date = z.string().refine(isDate, "must be a date as YYYY-MM-DD");
+const email = z.string().trim().toLowerCase().max(254).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "is not an email address");
+const password = z.string().min(10, "must be at least 10 characters").max(200);
+
+const Ingredient = z.object({
+  quantity: z.number().positive().max(100_000).nullable(),
+  unit: text(20),
+  name: text(120).min(1),
+  section: z.enum(SECTIONS).optional(),
+});
+
+const RecipeBody = z.object({
+  title: text(120).min(1),
+  servings: z.number().int().min(1).max(100).nullable().default(null),
+  steps: z.string().max(10_000).default(""),
+  notes: z.string().max(2_000).default(""),
+  favorite: z.boolean().default(false),
+  // A recipe's ingredients arrive either as the lines a person typed or as
+  // structured rows (from a meal suggestion).
+  ingredients_text: z.string().max(10_000).optional(),
+  ingredients: z.array(Ingredient).max(LIMITS.ingredientsPerRecipe).optional(),
+});
+
+const EntryBody = z.object({
+  date,
+  slot: z.enum(SLOTS),
+  recipe_id: z.number().int().positive().nullable().default(null),
+  title: text(120).default(""),
+  note: text(500).default(""),
+});
+
+export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, trustProxy = 0, now = Date.now }) {
+  const app = express();
+  app.disable("x-powered-by");
+  app.set("trust proxy", trustProxy);
+
+  const signInByEmail = createThrottle({ limit: 10, windowMs: MINUTES_15, now });
+  const authByAddress = createThrottle({ limit: 40, windowMs: MINUTES_15, now });
+  const mailByAddress = createThrottle({ limit: 6, windowMs: MINUTES_15, now });
+
+  app.use((req, res, next) => {
+    res.set("X-Content-Type-Options", "nosniff");
+    res.set("Referrer-Policy", "no-referrer");
+    res.set("X-Frame-Options", "DENY");
+    if (corsOrigin && req.get("origin") === corsOrigin) {
+      res.set("Access-Control-Allow-Origin", corsOrigin);
+      res.set("Access-Control-Allow-Headers", "authorization, content-type");
+      res.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE");
+      res.set("Vary", "Origin");
+      if (req.method === "OPTIONS") return res.sendStatus(204);
+    }
+    next();
+  });
+
+  const api = express.Router();
+  api.use(express.json({ limit: "64kb" }));
+  api.use((req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    next();
+  });
+
+  const parse = (schema, value) => {
+    const result = schema.safeParse(value);
+    if (result.success) return result.data;
+    const issue = result.error.issues[0];
+    throw new HttpError(400, `${issue.path.join(".") || "request"} ${issue.message}`);
+  };
+
+  const publicUser = (user) => ({ id: user.id, email: user.email, email_verified: user.email_verified_at != null });
+
+  function startSession(userId) {
+    const token = newToken();
+    db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(
+      hashToken(token),
+      userId,
+      now() + SESSION_DAYS * 86_400_000,
+    );
+    return token;
+  }
+
+  function emailToken(userId, kind, hours) {
+    const token = newToken();
+    db.prepare("DELETE FROM email_tokens WHERE user_id = ? AND kind = ?").run(userId, kind);
+    db.prepare("INSERT INTO email_tokens (token_hash, user_id, kind, expires_at) VALUES (?, ?, ?, ?)").run(
+      hashToken(token),
+      userId,
+      kind,
+      now() + hours * 3_600_000,
+    );
+    return token;
+  }
+
+  function redeemEmailToken(token, kind) {
+    const row = db
+      .prepare("DELETE FROM email_tokens WHERE token_hash = ? AND kind = ? RETURNING user_id, expires_at")
+      .get(hashToken(String(token)), kind);
+    if (!row || row.expires_at < now()) throw new HttpError(400, "That link has expired or was already used.");
+    return row.user_id;
+  }
+
+  async function sendVerification(user) {
+    const token = emailToken(user.id, "verify", VERIFY_HOURS);
+    await mailer.send({
+      to: user.email,
+      subject: "Confirm your email for PlannedPlates",
+      text: `Confirm this address for your PlannedPlates account:\n\n${publicUrl}/verify?token=${token}\n\nThe link works for ${VERIFY_HOURS} hours. If you did not sign up, ignore this email.`,
+    });
+  }
+
+  // A failed email must not fail the request that asked for it: the account
+  // exists either way, and the person can ask for the email again.
+  const sendQuietly = (promise) => promise.catch((err) => console.error("email not sent:", err.message));
+
+  function limitAddress(req) {
+    if (!authByAddress.take(req.ip)) throw new HttpError(429, "Too many attempts. Try again in 15 minutes.");
+  }
+
+  // ---- signed-out routes ----
+
+  api.post("/auth/signup", async (req, res) => {
+    limitAddress(req);
+    const body = parse(z.object({ email, password }), req.body);
+    if (db.prepare("SELECT 1 FROM users WHERE email = ?").get(body.email)) {
+      throw new HttpError(409, "That email already has an account. Sign in instead.");
+    }
+    const passwordHash = await hashPassword(body.password);
+    const user = transaction(db, () => {
+      const household = db.prepare("INSERT INTO households DEFAULT VALUES RETURNING id").get();
+      return db
+        .prepare("INSERT INTO users (household_id, email, password_hash) VALUES (?, ?, ?) RETURNING *")
+        .get(household.id, body.email, passwordHash);
+    });
+    await sendQuietly(sendVerification(user));
+    res.status(201).json({ token: startSession(user.id), user: publicUser(user) });
+  });
+
+  api.post("/auth/signin", async (req, res) => {
+    limitAddress(req);
+    const body = parse(z.object({ email, password: z.string().max(200) }), req.body);
+    if (!signInByEmail.take(body.email)) throw new HttpError(429, "Too many attempts. Try again in 15 minutes.");
+    const user = db.prepare("SELECT * FROM users WHERE email = ?").get(body.email);
+    if (!user || !(await verifyPassword(body.password, user.password_hash))) {
+      throw new HttpError(401, "Wrong email or password.");
+    }
+    signInByEmail.clear(body.email);
+    res.json({ token: startSession(user.id), user: publicUser(user) });
+  });
+
+  api.post("/auth/verify", (req, res) => {
+    limitAddress(req);
+    const userId = redeemEmailToken(req.body?.token, "verify");
+    db.prepare("UPDATE users SET email_verified_at = datetime('now') WHERE id = ?").run(userId);
+    res.json({ ok: true });
+  });
+
+  api.post("/auth/forgot", async (req, res) => {
+    limitAddress(req);
+    const body = parse(z.object({ email }), req.body);
+    const user = db.prepare("SELECT * FROM users WHERE email = ?").get(body.email);
+    if (user && mailByAddress.take(body.email)) {
+      const token = emailToken(user.id, "reset", RESET_HOURS);
+      await sendQuietly(
+        mailer.send({
+          to: user.email,
+          subject: "Reset your PlannedPlates password",
+          text: `Choose a new password for PlannedPlates:\n\n${publicUrl}/reset?token=${token}\n\nThe link works for ${RESET_HOURS} hour. If you did not ask for this, ignore this email.`,
+        }),
+      );
+    }
+    // The same answer whether or not the address has an account.
+    res.json({ ok: true });
+  });
+
+  api.post("/auth/reset", async (req, res) => {
+    limitAddress(req);
+    const body = parse(z.object({ token: z.string().max(200), password }), req.body);
+    const passwordHash = await hashPassword(body.password);
+    const userId = redeemEmailToken(body.token, "reset");
+    transaction(db, () => {
+      // The link reached the account's inbox, which also proves the address.
+      db.prepare(
+        "UPDATE users SET password_hash = ?, email_verified_at = COALESCE(email_verified_at, datetime('now')) WHERE id = ?",
+      ).run(passwordHash, userId);
+      db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
+    });
+    res.json({ ok: true });
+  });
+
+  // ---- everything below needs a session ----
+
+  api.use((req, res, next) => {
+    const token = bearerToken(req);
+    const user =
+      token &&
+      db
+        .prepare(
+          "SELECT users.* FROM sessions JOIN users ON users.id = sessions.user_id WHERE token_hash = ? AND expires_at > ?",
+        )
+        .get(hashToken(token), now());
+    if (!user) throw new HttpError(401, "Sign in to continue.");
+    req.user = user;
+    req.household = user.household_id;
+    req.sessionHash = hashToken(token);
+    next();
+  });
+
+  api.get("/me", (req, res) => res.json({ user: publicUser(req.user), limits: { ai_calls_per_day: LIMITS.aiCallsPerDay } }));
+
+  api.post("/auth/signout", (req, res) => {
+    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(req.sessionHash);
+    res.json({ ok: true });
+  });
+
+  api.post("/auth/resend-verification", async (req, res) => {
+    if (req.user.email_verified_at) return res.json({ ok: true });
+    if (!mailByAddress.take(req.user.email)) throw new HttpError(429, "Too many emails. Try again in 15 minutes.");
+    await sendVerification(req.user);
+    res.json({ ok: true });
+  });
+
+  api.delete("/account", async (req, res) => {
+    const body = parse(z.object({ password: z.string().max(200) }), req.body);
+    if (!(await verifyPassword(body.password, req.user.password_hash))) throw new HttpError(401, "Wrong password.");
+    transaction(db, () => {
+      db.prepare("DELETE FROM users WHERE id = ?").run(req.user.id);
+      // A household's recipes and plans go with its last member.
+      db.prepare("DELETE FROM households WHERE id = ? AND NOT EXISTS (SELECT 1 FROM users WHERE household_id = ?)").run(
+        req.household,
+        req.household,
+      );
+    });
+    res.json({ ok: true });
+  });
+
+  // ---- recipes ----
+
+  const ingredientsOf = (recipeId) =>
+    db
+      .prepare("SELECT quantity, unit, name, section FROM recipe_ingredients WHERE recipe_id = ? ORDER BY position")
+      .all(recipeId);
+
+  function ownRecipe(req, id) {
+    const recipe = db.prepare("SELECT * FROM recipes WHERE id = ? AND household_id = ?").get(Number(id), req.household);
+    if (!recipe) throw new HttpError(404, "That recipe was not found.");
+    return recipe;
+  }
+
+  const recipeJson = (recipe) => ({
+    id: recipe.id,
+    title: recipe.title,
+    servings: recipe.servings,
+    steps: recipe.steps,
+    notes: recipe.notes,
+    favorite: recipe.favorite === 1,
+    ingredients: ingredientsOf(recipe.id),
+  });
+
+  function ingredientRows(body) {
+    const rows = body.ingredients ?? parseIngredients(body.ingredients_text ?? "");
+    if (rows.length > LIMITS.ingredientsPerRecipe) {
+      throw new HttpError(400, `A recipe holds at most ${LIMITS.ingredientsPerRecipe} ingredients.`);
+    }
+    return rows.map((row) => ({ ...row, name: row.name.slice(0, 120), section: row.section ?? guessSection(row.name) }));
+  }
+
+  // Must run inside a transaction.
+  function writeRecipe(household, body, rows, existingId = null) {
+    let id = existingId;
+    if (id == null) {
+      const count = db.prepare("SELECT count(*) AS n FROM recipes WHERE household_id = ?").get(household).n;
+      if (count >= LIMITS.recipes) throw new HttpError(400, `You can keep at most ${LIMITS.recipes} recipes.`);
+      id = db
+        .prepare("INSERT INTO recipes (household_id, title, servings, steps, notes, favorite) VALUES (?, ?, ?, ?, ?, ?) RETURNING id")
+        .get(household, body.title, body.servings, body.steps, body.notes, body.favorite ? 1 : 0).id;
+    } else {
+      db.prepare("UPDATE recipes SET title = ?, servings = ?, steps = ?, notes = ?, favorite = ? WHERE id = ?").run(
+        body.title,
+        body.servings,
+        body.steps,
+        body.notes,
+        body.favorite ? 1 : 0,
+        id,
+      );
+      db.prepare("DELETE FROM recipe_ingredients WHERE recipe_id = ?").run(id);
+    }
+    const insert = db.prepare(
+      "INSERT INTO recipe_ingredients (recipe_id, position, quantity, unit, name, section) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    rows.forEach((row, i) => insert.run(id, i, row.quantity, row.unit, row.name, row.section));
+    return id;
+  }
+
+  api.get("/recipes", (req, res) => {
+    const recipes = db
+      .prepare("SELECT id, title, servings, favorite FROM recipes WHERE household_id = ? ORDER BY favorite DESC, title COLLATE NOCASE")
+      .all(req.household);
+    res.json({ recipes: recipes.map((r) => ({ ...r, favorite: r.favorite === 1 })) });
+  });
+
+  api.post("/recipes", (req, res) => {
+    const body = parse(RecipeBody, req.body);
+    const rows = ingredientRows(body);
+    const id = transaction(db, () => writeRecipe(req.household, body, rows));
+    res.status(201).json({ recipe: recipeJson(ownRecipe(req, id)) });
+  });
+
+  api.get("/recipes/:id", (req, res) => res.json({ recipe: recipeJson(ownRecipe(req, req.params.id)) }));
+
+  api.put("/recipes/:id", (req, res) => {
+    const recipe = ownRecipe(req, req.params.id);
+    const body = parse(RecipeBody, req.body);
+    const rows = ingredientRows(body);
+    transaction(db, () => {
+      writeRecipe(req.household, body, rows, recipe.id);
+      // A planned meal shows its recipe's name.
+      db.prepare("UPDATE plan_entries SET title = ? WHERE recipe_id = ?").run(body.title, recipe.id);
+    });
+    res.json({ recipe: recipeJson(ownRecipe(req, recipe.id)) });
+  });
+
+  api.delete("/recipes/:id", (req, res) => {
+    const recipe = ownRecipe(req, req.params.id);
+    db.prepare("DELETE FROM recipes WHERE id = ?").run(recipe.id);
+    res.json({ ok: true });
+  });
+
+  // ---- the week's plan ----
+
+  const weekStart = (req) => parse(date, req.params.start);
+
+  const entriesBetween = (household, from, to) =>
+    db
+      .prepare(
+        "SELECT id, date, slot, recipe_id, title, note FROM plan_entries WHERE household_id = ? AND date BETWEEN ? AND ? ORDER BY date, id",
+      )
+      .all(household, from, to);
+
+  // Must run inside a transaction when called more than once.
+  function addEntry(household, entry) {
+    const count = db
+      .prepare("SELECT count(*) AS n FROM plan_entries WHERE household_id = ? AND date = ?")
+      .get(household, entry.date).n;
+    if (count >= LIMITS.entriesPerDay) throw new HttpError(400, `A day holds at most ${LIMITS.entriesPerDay} meals.`);
+    return db
+      .prepare(
+        "INSERT INTO plan_entries (household_id, date, slot, recipe_id, title, note) VALUES (?, ?, ?, ?, ?, ?) RETURNING id, date, slot, recipe_id, title, note",
+      )
+      .get(household, entry.date, entry.slot, entry.recipe_id, entry.title, entry.note);
+  }
+
+  // An entry is either one of the household's recipes or a title typed in.
+  function resolveEntry(req, body) {
+    if (body.recipe_id != null) return { ...body, title: ownRecipe(req, body.recipe_id).title };
+    if (!body.title) throw new HttpError(400, "Give the meal a name or pick a recipe.");
+    return body;
+  }
+
+  api.get("/weeks/:start", (req, res) => {
+    const start = weekStart(req);
+    res.json({ start, entries: entriesBetween(req.household, start, addDays(start, 6)) });
+  });
+
+  api.post("/plan", (req, res) => {
+    const entry = resolveEntry(req, parse(EntryBody, req.body));
+    res.status(201).json({ entry: addEntry(req.household, entry) });
+  });
+
+  api.put("/plan/:id", (req, res) => {
+    const entry = resolveEntry(req, parse(EntryBody, req.body));
+    const updated = db
+      .prepare(
+        "UPDATE plan_entries SET date = ?, slot = ?, recipe_id = ?, title = ?, note = ? WHERE id = ? AND household_id = ? RETURNING id, date, slot, recipe_id, title, note",
+      )
+      .get(entry.date, entry.slot, entry.recipe_id, entry.title, entry.note, Number(req.params.id), req.household);
+    if (!updated) throw new HttpError(404, "That meal was not found.");
+    res.json({ entry: updated });
+  });
+
+  api.delete("/plan/:id", (req, res) => {
+    db.prepare("DELETE FROM plan_entries WHERE id = ? AND household_id = ?").run(Number(req.params.id), req.household);
+    res.json({ ok: true });
+  });
+
+  // Copies another week's meals onto this one, day for day.
+  api.post("/weeks/:start/copy", (req, res) => {
+    const start = weekStart(req);
+    const body = parse(z.object({ from: date, replace: z.boolean().default(false) }), req.body);
+    if (body.from === start) throw new HttpError(400, "Pick a different week to copy from.");
+    const source = entriesBetween(req.household, body.from, addDays(body.from, 6));
+    const shift = daysBetween(body.from, start);
+    transaction(db, () => {
+      if (body.replace) {
+        db.prepare("DELETE FROM plan_entries WHERE household_id = ? AND date BETWEEN ? AND ?").run(
+          req.household,
+          start,
+          addDays(start, 6),
+        );
+      }
+      for (const entry of source) addEntry(req.household, { ...entry, date: addDays(entry.date, shift) });
+    });
+    res.json({ start, entries: entriesBetween(req.household, start, addDays(start, 6)) });
+  });
+
+  // Saves meal suggestions the person accepted: each becomes a recipe and a
+  // planned meal, all or none.
+  api.post("/plan/accept", (req, res) => {
+    const Accepted = z.object({
+      meals: z
+        .array(
+          z.object({
+            date,
+            slot: z.enum(SLOTS),
+            title: text(120).min(1),
+            servings: z.number().int().min(1).max(100).nullable().default(null),
+            ingredients: z.array(Ingredient).max(LIMITS.ingredientsPerRecipe),
+            steps: z.array(text(1000)).max(50),
+          }),
+        )
+        .min(1)
+        .max(LIMITS.aiSlotsPerCall),
+    });
+    const { meals } = parse(Accepted, req.body);
+    const entries = transaction(db, () =>
+      meals.map((meal) => {
+        const recipe = { title: meal.title, servings: meal.servings, steps: meal.steps.join("\n"), notes: "", favorite: false };
+        const rows = meal.ingredients.map((row) => ({ ...row, section: row.section ?? guessSection(row.name) }));
+        const recipeId = writeRecipe(req.household, recipe, rows);
+        return addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: recipeId, title: meal.title, note: "" });
+      }),
+    );
+    res.status(201).json({ entries });
+  });
+
+  // ---- groceries ----
+
+  api.get("/weeks/:start/grocery", (req, res) => {
+    const start = weekStart(req);
+    const rows = db
+      .prepare(
+        `SELECT i.quantity, i.unit, i.name, i.section, r.title AS recipe_title
+         FROM plan_entries p
+         JOIN recipes r ON r.id = p.recipe_id
+         JOIN recipe_ingredients i ON i.recipe_id = r.id
+         WHERE p.household_id = ? AND p.date BETWEEN ? AND ?
+         ORDER BY p.date, p.id, i.position`,
+      )
+      .all(req.household, start, addDays(start, 6));
+    const checked = new Set(
+      db
+        .prepare("SELECT key FROM grocery_checks WHERE household_id = ? AND week_start = ?")
+        .all(req.household, start)
+        .map((row) => row.key),
+    );
+    const extras = db
+      .prepare("SELECT id, name, checked FROM grocery_extras WHERE household_id = ? AND week_start = ? ORDER BY id")
+      .all(req.household, start);
+    res.json({
+      start,
+      items: buildGroceryList(rows).map((item) => ({ ...item, checked: checked.has(item.key) })),
+      extras: extras.map((e) => ({ ...e, checked: e.checked === 1 })),
+    });
+  });
+
+  api.put("/weeks/:start/grocery/check", (req, res) => {
+    const start = weekStart(req);
+    const body = parse(z.object({ key: z.string().min(1).max(200), checked: z.boolean() }), req.body);
+    if (body.checked) {
+      db.prepare("INSERT OR IGNORE INTO grocery_checks (household_id, week_start, key) VALUES (?, ?, ?)").run(
+        req.household,
+        start,
+        body.key,
+      );
+    } else {
+      db.prepare("DELETE FROM grocery_checks WHERE household_id = ? AND week_start = ? AND key = ?").run(
+        req.household,
+        start,
+        body.key,
+      );
+    }
+    res.json({ ok: true });
+  });
+
+  api.post("/weeks/:start/grocery/extras", (req, res) => {
+    const start = weekStart(req);
+    const body = parse(z.object({ name: text(120).min(1) }), req.body);
+    const count = db
+      .prepare("SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND week_start = ?")
+      .get(req.household, start).n;
+    if (count >= LIMITS.extrasPerWeek) throw new HttpError(400, `A week's list holds at most ${LIMITS.extrasPerWeek} added items.`);
+    const extra = db
+      .prepare("INSERT INTO grocery_extras (household_id, week_start, name) VALUES (?, ?, ?) RETURNING id, name, checked")
+      .get(req.household, start, body.name);
+    res.status(201).json({ extra: { ...extra, checked: false } });
+  });
+
+  api.put("/grocery/extras/:id", (req, res) => {
+    const body = parse(z.object({ checked: z.boolean() }), req.body);
+    db.prepare("UPDATE grocery_extras SET checked = ? WHERE id = ? AND household_id = ?").run(
+      body.checked ? 1 : 0,
+      Number(req.params.id),
+      req.household,
+    );
+    res.json({ ok: true });
+  });
+
+  api.delete("/grocery/extras/:id", (req, res) => {
+    db.prepare("DELETE FROM grocery_extras WHERE id = ? AND household_id = ?").run(Number(req.params.id), req.household);
+    res.json({ ok: true });
+  });
+
+  // ---- meal suggestions ----
+
+  api.post("/weeks/:start/suggest", async (req, res) => {
+    const start = weekStart(req);
+    const body = parse(
+      z.object({
+        slots: z.array(z.object({ date, slot: z.enum(SLOTS) })).min(1).max(LIMITS.aiSlotsPerCall),
+        preferences: text(1000).default(""),
+      }),
+      req.body,
+    );
+    if (!suggest) throw new HttpError(503, "Meal suggestions are not set up on this server.");
+    if (!req.user.email_verified_at) throw new HttpError(403, "Confirm your email address to use meal suggestions.");
+    const days = weekDates(start);
+    if (body.slots.some((s) => !days.includes(s.date))) throw new HttpError(400, "Those days are not in this week.");
+
+    // The call is counted before it is made, so calls made at the same moment
+    // cannot all slip under the cap.
+    const utcDay = new Date(now()).toISOString().slice(0, 10);
+    const call = transaction(db, () => {
+      const used = db
+        .prepare("SELECT count(*) AS n FROM ai_calls WHERE household_id = ? AND utc_day = ?")
+        .get(req.household, utcDay).n;
+      if (used >= LIMITS.aiCallsPerDay) {
+        throw new HttpError(429, `You have used today's ${LIMITS.aiCallsPerDay} meal suggestions. More tomorrow.`);
+      }
+      return db.prepare("INSERT INTO ai_calls (household_id, utc_day) VALUES (?, ?) RETURNING id").get(req.household, utcDay);
+    });
+
+    const planned = entriesBetween(req.household, start, addDays(start, 6));
+    const favorites = db
+      .prepare("SELECT title FROM recipes WHERE household_id = ? AND favorite = 1 ORDER BY id DESC LIMIT 30")
+      .all(req.household)
+      .map((r) => r.title);
+    try {
+      const { meals, usage } = await suggest({ openSlots: body.slots, planned, favorites, preferences: body.preferences });
+      db.prepare("UPDATE ai_calls SET input_tokens = ?, output_tokens = ? WHERE id = ?").run(
+        usage.input_tokens,
+        usage.output_tokens,
+        call.id,
+      );
+      res.json({ meals });
+    } catch (err) {
+      if (err instanceof AiError) throw new HttpError(502, err.message);
+      throw err;
+    }
+  });
+
+  api.use((req, res) => res.status(404).json({ error: "Not found." }));
+
+  app.use("/api", api);
+
+  // The website is the exported Expo app: one page that routes in the browser.
+  if (webDir && existsSync(join(webDir, "index.html"))) {
+    app.use(express.static(webDir, { maxAge: "1h", index: false }));
+    app.get("/{*path}", (req, res) => {
+      res.set("Cache-Control", "no-cache");
+      res.sendFile(join(webDir, "index.html"));
+    });
+  }
+
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+    if (err.type === "entity.too.large") return res.status(413).json({ error: "That is too much to save at once." });
+    if (err.type === "entity.parse.failed") return res.status(400).json({ error: "The request was not valid JSON." });
+    console.error(err);
+    res.status(500).json({ error: "Something went wrong. Try again." });
+  });
+
+  return app;
+}

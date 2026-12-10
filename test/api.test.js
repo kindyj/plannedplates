@@ -1,0 +1,322 @@
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { createApp, LIMITS } from "../server/app.js";
+import { openDb } from "../server/db.js";
+
+// Drives the real HTTP API against an in-memory database, with email and the
+// meal planner replaced by stand-ins.
+
+const PASSWORD = "correct horse battery";
+let server;
+let base;
+let db;
+let clock = Date.parse("2026-12-09T12:00:00Z");
+const sent = [];
+const suggestCalls = [];
+
+before(async () => {
+  db = openDb(":memory:");
+  const app = createApp({
+    db,
+    mailer: { send: async (mail) => void sent.push(mail) },
+    suggest: async (input) => {
+      suggestCalls.push(input);
+      return {
+        meals: input.openSlots.map((slot) => ({
+          ...slot,
+          title: "Lentil soup",
+          servings: 4,
+          ingredients: [{ quantity: 1, unit: "cup", name: "lentils", section: "pantry" }],
+          steps: ["Simmer."],
+        })),
+        usage: { input_tokens: 10, output_tokens: 20 },
+      };
+    },
+    publicUrl: "http://plates.test",
+    now: () => clock,
+  });
+  await new Promise((resolve) => {
+    server = app.listen(0, "127.0.0.1", resolve);
+  });
+  base = `http://127.0.0.1:${server.address().port}/api`;
+});
+
+after(() => server.close());
+
+async function call(method, path, { token, body } = {}) {
+  const response = await fetch(base + path, {
+    method,
+    headers: {
+      ...(body !== undefined && { "content-type": "application/json" }),
+      ...(token && { authorization: `Bearer ${token}` }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+let people = 0;
+async function signUp() {
+  people += 1;
+  const email = `cook${people}@example.com`;
+  const { status, body } = await call("POST", "/auth/signup", { body: { email, password: PASSWORD } });
+  assert.equal(status, 201);
+  return { email, token: body.token };
+}
+
+const linkToken = (mail) => /token=([\w-]+)/.exec(mail.text)[1];
+const lastMailTo = (email) => sent.findLast((mail) => mail.to === email);
+
+async function verify(person) {
+  const { status } = await call("POST", "/auth/verify", { body: { token: linkToken(lastMailTo(person.email)) } });
+  assert.equal(status, 200);
+}
+
+test("a person signs up, signs out and signs back in", async () => {
+  const person = await signUp();
+  const me = await call("GET", "/me", { token: person.token });
+  assert.deepEqual(me.body.user, { id: me.body.user.id, email: person.email, email_verified: false });
+
+  await call("POST", "/auth/signout", { token: person.token });
+  assert.equal((await call("GET", "/me", { token: person.token })).status, 401);
+
+  const wrong = await call("POST", "/auth/signin", { body: { email: person.email, password: "not the password" } });
+  assert.equal(wrong.status, 401);
+  const right = await call("POST", "/auth/signin", { body: { email: person.email.toUpperCase(), password: PASSWORD } });
+  assert.equal(right.status, 200);
+  assert.equal((await call("GET", "/me", { token: right.body.token })).status, 200);
+});
+
+test("sign-up refuses a short password and an email already in use", async () => {
+  const short = await call("POST", "/auth/signup", { body: { email: "short@example.com", password: "tiny" } });
+  assert.equal(short.status, 400);
+  const person = await signUp();
+  const again = await call("POST", "/auth/signup", { body: { email: person.email, password: PASSWORD } });
+  assert.equal(again.status, 409);
+});
+
+test("every route past sign-in refuses a request with no session", async () => {
+  for (const [method, path] of [
+    ["GET", "/me"],
+    ["GET", "/recipes"],
+    ["GET", "/weeks/2026-12-07"],
+    ["GET", "/weeks/2026-12-07/grocery"],
+    ["POST", "/plan"],
+  ]) {
+    assert.equal((await call(method, path, { body: method === "POST" ? {} : undefined })).status, 401, path);
+  }
+});
+
+test("the emailed link confirms the address, once", async () => {
+  const person = await signUp();
+  const token = linkToken(lastMailTo(person.email));
+  assert.equal((await call("POST", "/auth/verify", { body: { token } })).status, 200);
+  assert.equal((await call("GET", "/me", { token: person.token })).body.user.email_verified, true);
+  assert.equal((await call("POST", "/auth/verify", { body: { token } })).status, 400);
+});
+
+test("a password reset signs out every device and the old password stops working", async () => {
+  const person = await signUp();
+  const before = sent.length;
+  await call("POST", "/auth/forgot", { body: { email: "nobody@example.com" } });
+  assert.equal(sent.length, before, "no email for an unknown address");
+
+  assert.equal((await call("POST", "/auth/forgot", { body: { email: person.email } })).status, 200);
+  const token = linkToken(lastMailTo(person.email));
+  const reset = await call("POST", "/auth/reset", { body: { token, password: "a brand new password" } });
+  assert.equal(reset.status, 200);
+
+  assert.equal((await call("GET", "/me", { token: person.token })).status, 401);
+  assert.equal((await call("POST", "/auth/signin", { body: { email: person.email, password: PASSWORD } })).status, 401);
+  const signin = await call("POST", "/auth/signin", { body: { email: person.email, password: "a brand new password" } });
+  assert.equal(signin.status, 200);
+});
+
+test("a reset link stops working after an hour", async () => {
+  const person = await signUp();
+  await call("POST", "/auth/forgot", { body: { email: person.email } });
+  const token = linkToken(lastMailTo(person.email));
+  clock += 61 * 60 * 1000;
+  const reset = await call("POST", "/auth/reset", { body: { token, password: "a brand new password" } });
+  assert.equal(reset.status, 400);
+});
+
+test("a recipe keeps the ingredients typed for it, and an edit replaces them", async () => {
+  const { token } = await signUp();
+  const created = await call("POST", "/recipes", {
+    token,
+    body: { title: "Tacos", servings: 4, ingredients_text: "1 lb ground beef\n8 tortillas\nsalt", steps: "Brown the beef." },
+  });
+  assert.equal(created.status, 201);
+  assert.deepEqual(
+    created.body.recipe.ingredients.map((i) => [i.quantity, i.unit, i.name, i.section]),
+    [
+      [1, "lb", "ground beef", "meat"],
+      [8, "", "tortillas", "bakery"],
+      [null, "", "salt", "pantry"],
+    ],
+  );
+
+  const id = created.body.recipe.id;
+  const edited = await call("PUT", `/recipes/${id}`, { token, body: { title: "Beef tacos", ingredients_text: "2 limes" } });
+  assert.equal(edited.body.recipe.title, "Beef tacos");
+  assert.equal(edited.body.recipe.ingredients.length, 1);
+
+  const list = await call("GET", "/recipes", { token });
+  assert.deepEqual(list.body.recipes.map((r) => r.title), ["Beef tacos"]);
+});
+
+test("one household cannot read or change another's recipes and plan", async () => {
+  const owner = await signUp();
+  const other = await signUp();
+  const recipe = (await call("POST", "/recipes", { token: owner.token, body: { title: "Secret stew" } })).body.recipe;
+  const entry = (
+    await call("POST", "/plan", { token: owner.token, body: { date: "2026-12-07", slot: "dinner", recipe_id: recipe.id } })
+  ).body.entry;
+
+  assert.equal((await call("GET", `/recipes/${recipe.id}`, { token: other.token })).status, 404);
+  assert.equal((await call("PUT", `/recipes/${recipe.id}`, { token: other.token, body: { title: "Mine" } })).status, 404);
+  assert.equal((await call("DELETE", `/recipes/${recipe.id}`, { token: other.token })).status, 404);
+  assert.deepEqual((await call("GET", "/recipes", { token: other.token })).body.recipes, []);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07", { token: other.token })).body.entries, []);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/grocery", { token: other.token })).body.items, []);
+
+  const plan = { date: "2026-12-07", slot: "dinner", recipe_id: recipe.id };
+  assert.equal((await call("POST", "/plan", { token: other.token, body: plan })).status, 404);
+  const hijack = await call("PUT", `/plan/${entry.id}`, { token: other.token, body: { ...plan, recipe_id: null, title: "Mine" } });
+  assert.equal(hijack.status, 404);
+  await call("DELETE", `/plan/${entry.id}`, { token: other.token });
+  assert.equal((await call("GET", "/weeks/2026-12-07", { token: owner.token })).body.entries.length, 1);
+});
+
+test("a week holds typed meals and recipes, and a renamed recipe renames its planned meals", async () => {
+  const { token } = await signUp();
+  const recipe = (await call("POST", "/recipes", { token, body: { title: "Chili" } })).body.recipe;
+  await call("POST", "/plan", { token, body: { date: "2026-12-08", slot: "dinner", recipe_id: recipe.id } });
+  await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "lunch", title: "Leftovers" } });
+  await call("POST", "/plan", { token, body: { date: "2026-12-14", slot: "lunch", title: "Next week" } });
+
+  assert.equal((await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "lunch" } })).status, 400);
+  assert.equal((await call("POST", "/plan", { token, body: { date: "2026-02-30", slot: "lunch", title: "x" } })).status, 400);
+
+  await call("PUT", `/recipes/${recipe.id}`, { token, body: { title: "Turkey chili" } });
+  const week = await call("GET", "/weeks/2026-12-07", { token });
+  assert.deepEqual(
+    week.body.entries.map((e) => [e.date, e.slot, e.title]),
+    [
+      ["2026-12-07", "lunch", "Leftovers"],
+      ["2026-12-08", "dinner", "Turkey chili"],
+    ],
+  );
+
+  await call("DELETE", `/recipes/${recipe.id}`, { token });
+  const after = (await call("GET", "/weeks/2026-12-07", { token })).body.entries;
+  assert.deepEqual(after.map((e) => [e.title, e.recipe_id]), [["Leftovers", null], ["Turkey chili", null]]);
+});
+
+test("copying a week moves each meal to the same weekday, and replace clears the week first", async () => {
+  const { token } = await signUp();
+  await call("POST", "/plan", { token, body: { date: "2026-11-30", slot: "dinner", title: "Monday pasta" } });
+  await call("POST", "/plan", { token, body: { date: "2026-12-06", slot: "dinner", title: "Sunday roast" } });
+  await call("POST", "/plan", { token, body: { date: "2026-12-09", slot: "lunch", title: "Already here" } });
+
+  const copied = await call("POST", "/weeks/2026-12-07/copy", { token, body: { from: "2026-11-30" } });
+  assert.deepEqual(
+    copied.body.entries.map((e) => [e.date, e.title]),
+    [
+      ["2026-12-07", "Monday pasta"],
+      ["2026-12-09", "Already here"],
+      ["2026-12-13", "Sunday roast"],
+    ],
+  );
+
+  const replaced = await call("POST", "/weeks/2026-12-07/copy", { token, body: { from: "2026-11-30", replace: true } });
+  assert.deepEqual(replaced.body.entries.map((e) => e.title), ["Monday pasta", "Sunday roast"]);
+  assert.equal((await call("GET", "/weeks/2026-11-30", { token })).body.entries.length, 2, "the source week is untouched");
+});
+
+test("the grocery list comes from the week's recipes and remembers what is ticked", async () => {
+  const { token } = await signUp();
+  const tacos = (await call("POST", "/recipes", { token, body: { title: "Tacos", ingredients_text: "1 onion\n1 lb beef" } })).body.recipe;
+  const soup = (await call("POST", "/recipes", { token, body: { title: "Soup", ingredients_text: "2 onions" } })).body.recipe;
+  await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", recipe_id: tacos.id } });
+  await call("POST", "/plan", { token, body: { date: "2026-12-08", slot: "dinner", recipe_id: soup.id } });
+  await call("POST", "/plan", { token, body: { date: "2026-12-15", slot: "dinner", recipe_id: soup.id } });
+
+  let list = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body;
+  assert.deepEqual(list.items.map((i) => [i.name, i.quantity, i.checked]), [["onion", 3, false], ["beef", 1, false]]);
+
+  await call("PUT", "/weeks/2026-12-07/grocery/check", { token, body: { key: list.items[0].key, checked: true } });
+  const extra = (await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "Paper towels" } })).body.extra;
+  await call("PUT", `/grocery/extras/${extra.id}`, { token, body: { checked: true } });
+
+  list = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body;
+  assert.deepEqual(list.items.map((i) => i.checked), [true, false]);
+  assert.deepEqual(list.extras, [{ id: extra.id, name: "Paper towels", checked: true }]);
+
+  const nextWeek = (await call("GET", "/weeks/2026-12-14/grocery", { token })).body;
+  assert.deepEqual(nextWeek.items.map((i) => [i.name, i.quantity, i.checked]), [["onions", 2, false]]);
+  assert.deepEqual(nextWeek.extras, []);
+});
+
+test("meal suggestions need a confirmed email, stay inside the week and stop at the daily cap", async () => {
+  const person = await signUp();
+  const { token } = person;
+  const ask = (slots) => call("POST", "/weeks/2026-12-07/suggest", { token, body: { slots, preferences: "vegetarian" } });
+  const monday = [{ date: "2026-12-07", slot: "dinner" }];
+
+  assert.equal((await ask(monday)).status, 403);
+  await verify(person);
+  assert.equal((await ask([{ date: "2026-12-20", slot: "dinner" }])).status, 400);
+
+  await call("POST", "/plan", { token, body: { date: "2026-12-08", slot: "dinner", title: "Chili" } });
+  const first = await ask(monday);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.meals[0].title, "Lentil soup");
+  const input = suggestCalls.at(-1);
+  assert.equal(input.preferences, "vegetarian");
+  assert.deepEqual(input.planned.map((p) => p.title), ["Chili"]);
+
+  for (let i = 1; i < LIMITS.aiCallsPerDay; i++) assert.equal((await ask(monday)).status, 200);
+  assert.equal((await ask(monday)).status, 429);
+  clock += 24 * 60 * 60 * 1000;
+  assert.equal((await ask(monday)).status, 200);
+
+  const accepted = await call("POST", "/plan/accept", { token, body: { meals: first.body.meals } });
+  assert.equal(accepted.status, 201);
+  const recipes = (await call("GET", "/recipes", { token })).body.recipes;
+  assert.deepEqual(recipes.map((r) => r.title), ["Lentil soup"]);
+  const grocery = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body.items;
+  assert.deepEqual(grocery.map((i) => [i.quantity, i.unit, i.name]), [[1, "cup", "lentils"]]);
+});
+
+test("deleting an account needs the password and takes the household's data with it", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await call("POST", "/recipes", { token, body: { title: "Gone soon", ingredients_text: "1 egg" } });
+  await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", title: "Gone too" } });
+
+  assert.equal((await call("DELETE", "/account", { token, body: { password: "wrong password" } })).status, 401);
+  assert.equal((await call("DELETE", "/account", { token, body: { password: PASSWORD } })).status, 200);
+  assert.equal((await call("GET", "/me", { token })).status, 401);
+
+  const left = (table) => db.prepare(`SELECT count(*) AS n FROM ${table} WHERE title LIKE 'Gone%'`).get().n;
+  assert.equal(left("recipes"), 0);
+  assert.equal(left("plan_entries"), 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM users WHERE email = ?").get(person.email).n, 0);
+});
+
+test("every table that holds a household's data is deleted with the household", () => {
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name);
+  for (const table of tables.filter((t) => t !== "households")) {
+    const cascades = db.prepare(`PRAGMA foreign_key_list(${table})`).all().some((fk) => fk.on_delete === "CASCADE");
+    assert.ok(cascades, `${table} has no ON DELETE CASCADE parent`);
+  }
+});
+
+test("sign-in is refused after too many wrong passwords for one email", async () => {
+  const person = await signUp();
+  const attempt = (password) => call("POST", "/auth/signin", { body: { email: person.email, password } });
+  for (let i = 0; i < 10; i++) assert.equal((await attempt("wrong password")).status, 401);
+  assert.equal((await attempt(PASSWORD)).status, 429);
+});

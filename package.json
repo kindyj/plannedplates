@@ -1,0 +1,22 @@
+{
+  "name": "plannedplates",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "PlannedPlates: plan a week of meals, keep recipes, and get the grocery list.",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server/index.js",
+    "dev": "node --env-file-if-exists=.env --watch server/index.js",
+    "test": "node --test \"test/*.test.js\"",
+    "build:web": "cd client && npx expo export --platform web"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
+    "express": "^5.3.0",
+    "zod": "^4.6.7"
+  }
+}

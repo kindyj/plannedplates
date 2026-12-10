@@ -1,0 +1,107 @@
+export const SECTIONS = ["produce", "meat", "dairy", "bakery", "pantry", "frozen", "other"];
+
+const UNIT_ALIASES = {
+  tsp: ["tsp", "teaspoon", "teaspoons"],
+  tbsp: ["tbsp", "tablespoon", "tablespoons"],
+  cup: ["cup", "cups", "c"],
+  oz: ["oz", "ounce", "ounces"],
+  lb: ["lb", "lbs", "pound", "pounds"],
+  g: ["g", "gram", "grams"],
+  kg: ["kg", "kilogram", "kilograms"],
+  ml: ["ml", "milliliter", "milliliters"],
+  l: ["l", "liter", "liters"],
+  can: ["can", "cans"],
+  clove: ["clove", "cloves"],
+  pinch: ["pinch", "pinches"],
+  slice: ["slice", "slices"],
+  bunch: ["bunch", "bunches"],
+  package: ["package", "packages", "pkg"],
+};
+const UNITS = new Map(Object.entries(UNIT_ALIASES).flatMap(([unit, names]) => names.map((n) => [n, unit])));
+
+const SECTION_WORDS = {
+  produce:
+    "onion garlic tomato potato carrot celery pepper lettuce spinach kale broccoli cauliflower zucchini cucumber mushroom avocado lemon lime apple banana berry berries orange cilantro parsley basil ginger scallion cabbage corn squash herb",
+  meat: "chicken beef pork turkey bacon sausage ham steak lamb salmon shrimp fish tuna",
+  dairy: "milk butter cheese cream yogurt egg eggs parmesan mozzarella cheddar",
+  bakery: "bread bun buns tortilla tortillas bagel pita roll rolls baguette",
+  frozen: "frozen",
+};
+const SECTION_BY_WORD = new Map(
+  Object.entries(SECTION_WORDS).flatMap(([section, words]) => words.split(" ").map((w) => [w, section])),
+);
+
+function singular(word) {
+  if (word.endsWith("ies")) return word;
+  if (word.endsWith("oes")) return word.slice(0, -2);
+  return word.endsWith("s") && !word.endsWith("ss") ? word.slice(0, -1) : word;
+}
+
+// Best guess at the store section from the ingredient's name. "frozen" wins
+// over the food it describes; canned and dried foods are shelved in the pantry.
+export function guessSection(name) {
+  const words = name.toLowerCase().match(/[a-z]+/g) ?? [];
+  if (words.includes("frozen")) return "frozen";
+  if (words.some((w) => ["canned", "dried", "powder", "sauce", "paste", "broth", "stock", "oil"].includes(w))) {
+    return "pantry";
+  }
+  for (const word of words) {
+    const section = SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word));
+    if (section) return section;
+  }
+  return "pantry";
+}
+
+function parseQuantity(text) {
+  const mixed = /^(\d+)\s+(\d+)\/(\d+)$/.exec(text);
+  if (mixed) return Number(mixed[1]) + Number(mixed[2]) / Number(mixed[3]);
+  const fraction = /^(\d+)\/(\d+)$/.exec(text);
+  if (fraction) return Number(fraction[1]) / Number(fraction[2]);
+  return Number(text);
+}
+
+// Reads one line a person typed, such as "1 1/2 cups flour" or "salt".
+export function parseIngredientLine(line) {
+  const text = line.trim().replace(/\s+/g, " ");
+  if (!text) return null;
+  const match = /^(\d+ \d+\/\d+|\d+\/\d+|\d+(?:\.\d+)?)\s*(.*)$/.exec(text);
+  if (!match || !match[2]) return { quantity: null, unit: "", name: text, section: guessSection(text) };
+
+  const quantity = parseQuantity(match[1]);
+  const [first, ...rest] = match[2].split(" ");
+  const unit = UNITS.get(first.toLowerCase().replace(/\.$/, ""));
+  const name = unit && rest.length ? rest.join(" ").replace(/^of /i, "") : match[2];
+  if (!Number.isFinite(quantity) || quantity <= 0) {
+    return { quantity: null, unit: "", name: text, section: guessSection(text) };
+  }
+  return { quantity, unit: unit && rest.length ? unit : "", name, section: guessSection(name) };
+}
+
+export function parseIngredients(text) {
+  return text.split(/\r?\n/).map(parseIngredientLine).filter(Boolean);
+}
+
+export function groceryKey(name, unit) {
+  const words = name.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  return `${words.map(singular).join(" ")}|${unit}`;
+}
+
+// Combines the ingredients of every planned recipe into one list. Lines with
+// the same name and unit are added together; a line with no quantity keeps the
+// item on the list without a number.
+export function buildGroceryList(rows) {
+  const items = new Map();
+  for (const row of rows) {
+    const key = groceryKey(row.name, row.unit);
+    let item = items.get(key);
+    if (!item) {
+      item = { key, name: row.name, unit: row.unit, quantity: null, section: row.section, recipes: [] };
+      items.set(key, item);
+    }
+    if (row.quantity != null) item.quantity = (item.quantity ?? 0) + row.quantity;
+    if (!item.recipes.includes(row.recipe_title)) item.recipes.push(row.recipe_title);
+  }
+  return [...items.values()].sort(
+    (a, b) => SECTIONS.indexOf(a.section) - SECTIONS.indexOf(b.section) || a.name.localeCompare(b.name),
+  );
+}

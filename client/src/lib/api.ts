@@ -1,0 +1,93 @@
+import * as SecureStore from 'expo-secure-store';
+import { Platform } from 'react-native';
+
+// On the website the API is the page's own origin. The iPhone app has no
+// origin, so it is built with the site's address.
+const BASE = process.env.EXPO_PUBLIC_API_URL ?? (Platform.OS === 'web' ? '' : 'https://plannedplates.com');
+const TOKEN_KEY = 'plannedplates.session';
+
+export const SLOTS = ['breakfast', 'lunch', 'dinner', 'snack'] as const;
+export type Slot = (typeof SLOTS)[number];
+export const SECTIONS = ['produce', 'meat', 'dairy', 'bakery', 'pantry', 'frozen', 'other'] as const;
+
+export type User = { id: number; email: string; email_verified: boolean };
+export type Ingredient = { quantity: number | null; unit: string; name: string; section?: string };
+export type RecipeSummary = { id: number; title: string; servings: number | null; favorite: boolean };
+export type Recipe = RecipeSummary & { steps: string; notes: string; ingredients: Ingredient[] };
+export type Entry = { id: number; date: string; slot: Slot; recipe_id: number | null; title: string; note: string };
+export type GroceryItem = Ingredient & { key: string; section: string; checked: boolean; recipes: string[] };
+export type GroceryExtra = { id: number; name: string; checked: boolean };
+export type SuggestedMeal = {
+  date: string;
+  slot: Slot;
+  title: string;
+  servings: number;
+  ingredients: Ingredient[];
+  steps: string[];
+};
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+let token: string | null = null;
+let onSignedOut: () => void = () => {};
+
+export const tokenStore = {
+  async load() {
+    token = Platform.OS === 'web' ? localStorage.getItem(TOKEN_KEY) : await SecureStore.getItemAsync(TOKEN_KEY);
+    return token;
+  },
+  async save(value: string | null) {
+    token = value;
+    if (Platform.OS === 'web') {
+      if (value) localStorage.setItem(TOKEN_KEY, value);
+      else localStorage.removeItem(TOKEN_KEY);
+    } else if (value) await SecureStore.setItemAsync(TOKEN_KEY, value);
+    else await SecureStore.deleteItemAsync(TOKEN_KEY);
+  },
+  // Called when the server no longer accepts the session.
+  onSignedOut(handler: () => void) {
+    onSignedOut = handler;
+  },
+};
+
+export async function api<T = { ok: true }>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${BASE}/api${path}`, {
+      method,
+      headers: {
+        ...(body !== undefined && { 'content-type': 'application/json' }),
+        ...(token && { authorization: `Bearer ${token}` }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError(0, 'No connection. Check your internet and try again.');
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    if (response.status === 401 && token) {
+      await tokenStore.save(null);
+      onSignedOut();
+    }
+    throw new ApiError(response.status, data.error ?? 'Something went wrong. Try again.');
+  }
+  return data as T;
+}
+
+export function formatIngredient(i: Ingredient) {
+  if (i.quantity == null) return i.name;
+  const whole = Math.floor(i.quantity);
+  const fractions: Record<string, string> = { '0.25': '1/4', '0.33': '1/3', '0.5': '1/2', '0.67': '2/3', '0.75': '3/4' };
+  const fraction = fractions[String(Math.round((i.quantity - whole) * 100) / 100)];
+  const amount =
+    i.quantity === whole ? String(whole) : fraction ? `${whole ? `${whole} ` : ''}${fraction}` : String(Math.round(i.quantity * 100) / 100);
+  return [amount, i.unit, i.name].filter(Boolean).join(' ');
+}

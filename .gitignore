@@ -1,0 +1,18 @@
+node_modules/
+
+# Real settings and secrets. Commit .env.example only.
+.env
+.env.*
+!.env.example
+
+# The database, fake emails and anything else the server writes.
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Browser test output
+.playwright-mcp/
+
+.DS_Store
+npm-debug.*
