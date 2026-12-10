@@ -1,7 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod";
-import { ingredientLabel, SECTIONS } from "./ingredients.js";
+import { savedRecipeText, SECTIONS } from "./ingredients.js";
 
 // The only file that talks to Claude.
 
@@ -12,6 +12,8 @@ const Ideas = z.object({
     z.object({
       // The number of the saved recipe this meal is, or null for a new meal.
       saved: z.number().int().nullable(),
+      // For a saved recipe, the numbers of its ingredients that are not on hand.
+      missing: z.array(z.number().int()),
       title: z.string(),
       servings: z.number().int(),
       ingredients: z.array(
@@ -35,8 +37,9 @@ You are given what the person says is on hand, what is already planned that week
 Saved recipes:
 - A saved recipe is offered only when it passes the same test as any other meal: every main ingredient is on hand. Sharing one ingredient with what is on hand is not enough.
 - When a saved recipe passes, offer it rather than a meal of your own that would use the same food. The household chose to keep it.
-- For a saved recipe, set "saved" to its number, give its title as written, and list its ingredients exactly as written, each marked on hand or not. Leave its steps empty: the household has them.
-- For a meal of your own, set "saved" to null.
+- For a saved recipe, set "saved" to its number and give its title as written. In "missing", list the numbers of its ingredients that are not on hand, and nothing else. Leave its ingredients and steps empty: the household has them.
+- A saved recipe with no ingredients listed is a ready-made item or a meal known by its name: judge it by its title.
+- For a meal of your own, set "saved" to null and leave "missing" empty.
 - Offer a saved recipe at most once.
 
 How many to return:
@@ -71,6 +74,7 @@ export function tidy(ideas, most) {
   return ideas
     .map((idea) => ({
       saved: idea.saved,
+      missing: idea.missing,
       title: idea.title.trim().slice(0, 120),
       servings: idea.servings >= 1 && idea.servings <= 100 ? idea.servings : 4,
       ingredients: idea.ingredients
@@ -91,14 +95,11 @@ export function tidy(ideas, most) {
 
 export function createSuggester({ client = new Anthropic(), model = "claude-opus-5-5" } = {}) {
   return async function suggest({ onHand, planned, favorites, saved, most }) {
-    const recipes = saved.map(
-      (recipe, i) => `Recipe ${i + 1}: ${recipe.title}\n${recipe.ingredients.map((row) => `- ${ingredientLabel(row)}`).join("\n")}`,
-    );
     const request = [
       `<on_hand>\n${onHand}\n</on_hand>`,
       `Already planned this week:\n${planned.map((p) => `- ${p.date} ${p.slot}: ${p.title}`).join("\n") || "(nothing)"}`,
       `Favorite recipes:\n${favorites.map((t) => `- ${t}`).join("\n") || "(none saved)"}`,
-      `<saved_recipes>\n${recipes.join("\n\n") || "(none use what is on hand)"}\n</saved_recipes>`,
+      `<saved_recipes>\n${saved.map((recipe, i) => savedRecipeText(recipe, i + 1)).join("\n\n") || "(none use what is on hand)"}\n</saved_recipes>`,
     ].join("\n\n");
 
     let response;

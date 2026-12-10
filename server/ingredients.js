@@ -91,42 +91,62 @@ export function groceryKey(name, unit) {
   return `${words.map(singular).join(" ")}|${unit}`;
 }
 
-// Words that do not say which food a line names: amounts, how it is prepared,
-// and what every kitchen is taken to have.
+// Words that do not say which food a line names: amounts and how it is
+// prepared.
 const NOT_A_FOOD = new Set(
   [
     ...UNITS.keys(),
-    ..."salt pepper oil water and the with for from half bag box jar bottle some few lot left leftover fresh frozen dried canned large small medium whole chopped diced sliced minced cooked raw boneless skinless ground".split(
+    ..."and the with for from half bag box jar bottle some few lot left leftover fresh frozen dried canned large small medium whole chopped diced sliced minced cooked raw boneless skinless ground".split(
       " ",
     ),
   ].map(singular),
 );
+// What every kitchen is taken to have, and the words that only say which kind:
+// "olive oil" and "black pepper" are staples, "bell pepper" and "olives" are food.
+const STAPLES = new Set(["salt", "pepper", "oil", "water"]);
+const STAPLE_KINDS = new Set(["kosher", "sea", "table", "black", "white", "olive", "vegetable", "canola", "cooking"]);
+// A color tells two foods apart but does not name one: "black beans" should
+// not find "black olives".
+const COLORS = new Set(["black", "white", "red", "green", "yellow"]);
 
-function foodWords(text) {
-  const words = text.toLowerCase().match(/\p{L}{3,}/gu) ?? [];
-  return words.map(singular).filter((word) => !NOT_A_FOOD.has(word));
+// The words of one item that name its food. None for a staple, which is
+// told by the word as written: "pepper" is the spice, "peppers" are food.
+function foodWords(item) {
+  const words = (item.toLowerCase().match(/\p{L}{3,}/gu) ?? []).filter((word) => !NOT_A_FOOD.has(singular(word)));
+  const staple = words.some((word) => STAPLES.has(word)) && words.every((word) => STAPLES.has(word) || STAPLE_KINDS.has(word));
+  return staple ? [] : words.map(singular).filter((word) => !COLORS.has(word));
 }
 
-// The saved recipes that use something the person listed as on hand, the ones
-// using the most of it first. A recipe is matched by the words of its
-// ingredients' names, so "chicken" finds "chicken thighs". Returns at most
-// `most` recipes whose titles and ingredient lines together fit in `room`
-// characters; a recipe too long to fit is passed over.
-export function recipesUsing(onHand, recipes, { most, room }) {
-  const have = new Set(foodWords(onHand));
-  const ranked = recipes
+// The ids of the recipes that use something the person listed as on hand,
+// those with the largest share of their food on hand first. Each recipe is its
+// `id` and the `names` of its ingredients, matched by the words of the names,
+// so "chicken" finds "chicken thighs". Staples count neither for nor against.
+export function recipesUsing(onHand, recipes) {
+  const have = new Set(onHand.split(/[\n,;]+/).flatMap(foodWords));
+  return recipes
     .map((recipe) => {
-      const used = recipe.ingredients.filter((row) => foodWords(row.name).some((word) => have.has(word))).length;
-      return { recipe, used, share: used / recipe.ingredients.length };
+      const foods = recipe.names.map(foodWords).filter((words) => words.length > 0);
+      const used = foods.filter((words) => words.some((word) => have.has(word))).length;
+      return { id: recipe.id, used, share: used / foods.length };
     })
     .filter((match) => match.used > 0)
-    .sort((a, b) => b.used - a.used || b.share - a.share);
+    .sort((a, b) => b.share - a.share || b.used - a.used)
+    .map((match) => match.id);
+}
 
+// A saved recipe as the meal planner is shown it, its ingredients numbered.
+export function savedRecipeText(recipe, number) {
+  const rows = recipe.ingredients.map((row, i) => `${i + 1}. ${ingredientLabel(row)}`);
+  return [`Recipe ${number}: ${recipe.title}`, ...(rows.length > 0 ? rows : ["(no ingredients listed)"])].join("\n");
+}
+
+// The recipes, in the order given, whose text together fits in `room`
+// characters. One too long to fit is passed over.
+export function recipesThatFit(recipes, room) {
   const chosen = [];
   let left = room;
-  for (const { recipe } of ranked) {
-    if (chosen.length === most) break;
-    const size = recipe.title.length + recipe.ingredients.reduce((sum, row) => sum + ingredientLabel(row).length, 0);
+  for (const recipe of recipes) {
+    const size = savedRecipeText(recipe, recipes.length).length;
     if (size > left) continue;
     left -= size;
     chosen.push(recipe);

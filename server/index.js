@@ -37,9 +37,10 @@ const fakeSuggest = async ({ onHand, saved, most }) => ({
   ideas: [
     ...saved.map((recipe, i) => ({
       saved: i + 1,
+      missing: [],
       title: recipe.title,
       servings: 4,
-      ingredients: recipe.ingredients.map((row) => ({ ...row, on_hand: true })),
+      ingredients: [],
       steps: [],
     })),
     ...onHand
@@ -48,6 +49,7 @@ const fakeSuggest = async ({ onHand, saved, most }) => ({
       .filter(Boolean)
       .map((item) => ({
         saved: null,
+        missing: [],
         title: item[0].toUpperCase() + item.slice(1),
         servings: 4,
         ingredients: [

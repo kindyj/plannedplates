@@ -32,7 +32,13 @@ export default function SuggestScreen() {
   }
 
   const place = (index: number, change: Partial<Place>) => setPlaces(places.map((p, i) => (i === index ? { ...p, ...change } : p)));
-  const placed = (ideas ?? []).flatMap((idea, i) => (places[i]?.date ? [{ ...idea, date: places[i].date, slot: places[i].slot }] : []));
+  // A recipe the household already keeps is placed by its id, with what is on hand for it.
+  const placed = (ideas ?? []).flatMap((idea, i): object[] => {
+    const { date, slot } = places[i] ?? {};
+    if (!date) return [];
+    if (idea.recipe_id == null) return [{ ...idea, date, slot }];
+    return [{ date, slot, recipe_id: idea.recipe_id, have: idea.ingredients.filter((row) => row.on_hand).map((row) => row.name) }];
+  });
 
   async function accept() {
     setBusy(true);
@@ -64,8 +70,12 @@ export default function SuggestScreen() {
             <Card key={`${i} ${idea.title}`}>
               <Body>{idea.title}</Body>
               {idea.recipe_id != null && <Body muted>One of your recipes</Body>}
-              <Body muted>Uses: {have.map((row) => row.name).join(', ') || 'nothing you listed'}</Body>
-              <Body muted>{need.length > 0 ? `To buy: ${need.map(formatIngredient).join(', ')}` : 'Nothing to buy'}</Body>
+              {idea.ingredients.length > 0 && (
+                <>
+                  <Body muted>Uses: {have.map((row) => row.name).join(', ') || 'nothing you listed'}</Body>
+                  <Body muted>{need.length > 0 ? `To buy: ${need.map(formatIngredient).join(', ')}` : 'Nothing to buy'}</Body>
+                </>
+              )}
               <Label>Day</Label>
               <View style={ui.wrap}>
                 {weekDates(week).map((date) => (
