@@ -36,6 +36,7 @@ Weekly meal planner for phones: a week's plan, a recipe library, a grocery list 
 - **A price or a food-or-household mark the person set is never replaced by an estimate.** Both are remembered per household in `item_facts`.
 - **A Claude call goes through `server/suggest.js`, is counted in `ai_calls` before it is made, and needs a confirmed email.** Open sign-up means anyone can spend the API key.
 - **A column added to a table that already exists goes in `ADDED_COLUMNS` in `server/db.js`,** not in `SCHEMA`, and an index on such a column in `ADDED_INDEXES`. `CREATE TABLE IF NOT EXISTS` leaves the live database's table as it is, so a column written only into `SCHEMA` exists in tests and is missing on the host.
+- **A row read before an `await` is checked again in the write that follows it.** SQLite gives the id of a deleted row to the next one made, so an id alone does not say it is still the same account, household or call. Match something that cannot be reused as well: the session's token hash, the password hash, or the row's own content.
 - **A transaction is one synchronous call** (`transaction()` in `server/db.js`), never held open across an `await`.
 - **Every server a test starts listens on `127.0.0.1`.** With no host it is reachable from the local network and opens a Windows firewall prompt.
 - **Limits are `LIMITS` in `server/app.js`,** the same for everyone.
