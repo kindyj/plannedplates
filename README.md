@@ -2,7 +2,7 @@
 
 Plan a week of meals on your phone, keep your recipes, and shop from one grocery list.
 
-- **Plan**: a Monday-to-Sunday week of breakfasts, lunches, dinners and snacks. Copy last week with one tap.
+- **Plan**: a week of breakfasts, lunches, dinners and snacks. Copy last week with one tap. The week starts on the day you choose.
 - **Recipes**: type ingredients one per line (`1 1/2 cups flour`) and they are read into amounts.
 - **Groceries**: the week's recipes added up into one tick-off list, grouped by store section.
 - **Suggestions**: Claude fills the empty meals from what you ask for; you choose which to keep.

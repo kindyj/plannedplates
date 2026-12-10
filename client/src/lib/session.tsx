@@ -62,6 +62,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setWeekStartsOn: async (day: number) => {
         const result = await api<{ user: User }>('PUT', '/household', { week_starts_on: day });
         setUser(result.user);
+        // Back to the week that holds today, counted from the new day.
+        setPicked(null);
       },
       refresh,
       signIn: enter('/auth/signin'),
