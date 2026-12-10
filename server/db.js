@@ -96,6 +96,10 @@ export function openDb(path, journalMode = "WAL") {
   if (!/^(WAL|DELETE|TRUNCATE)$/.test(journalMode)) throw new Error(`Unknown journal mode: ${journalMode}`);
   const db = new DatabaseSync(path);
   db.exec("PRAGMA foreign_keys = ON");
+  // Wait for another connection's lock instead of failing at once: adding a
+  // column or an index at startup needs the write lock, and the process being
+  // replaced may still hold the database.
+  db.exec("PRAGMA busy_timeout = 5000");
   if (path !== ":memory:") db.exec(`PRAGMA journal_mode = ${journalMode}`);
   db.exec(SCHEMA);
   for (const [table, column, definition] of ADDED_COLUMNS) addColumn(db, table, column, definition);

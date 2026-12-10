@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { View } from 'react-native';
 
 import { Body, Button, Card, Check, confirm, Field, Heading, Label, Loading, Notice, Screen, styles as ui } from '@/components/ui';
-import { api, formatIngredient, type Recipe } from '@/lib/api';
+import { api, ApiError, formatIngredient, type Recipe } from '@/lib/api';
 import { leave } from '@/lib/nav';
 
 type Draft = { title: string; servings: string; ingredients: string; steps: string; notes: string; favorite: boolean };
@@ -56,9 +56,16 @@ export default function RecipeScreen() {
     };
     try {
       if (isNew) {
-        const newId = createdId ?? (await api<{ recipe: Recipe }>('POST', '/recipes', body)).recipe.id;
+        // A Save after a failed link writes to the recipe the first Save created.
+        const saved = createdId == null ? await api<{ recipe: Recipe }>('POST', '/recipes', body) : await api<{ recipe: Recipe }>('PUT', `/recipes/${createdId}`, body);
+        const newId = saved.recipe.id;
         setCreatedId(newId);
-        if (entry && /^\d+$/.test(entry)) await api('PUT', `/plan/${entry}/recipe`, { recipe_id: newId });
+        if (entry && /^\d+$/.test(entry)) {
+          // A planned meal removed meanwhile is no reason to keep the recipe from saving.
+          await api('PUT', `/plan/${entry}/recipe`, { recipe_id: newId }).catch((err) => {
+            if (!(err instanceof ApiError && err.status === 404)) throw err;
+          });
+        }
         router.replace(`/recipe/${newId}`);
         return;
       }
