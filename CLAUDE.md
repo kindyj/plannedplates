@@ -35,15 +35,18 @@ Weekly meal planner for phones: a week's plan, a recipe library, a grocery list 
 - **Every server a test starts listens on `127.0.0.1`.** With no host it is reachable from the local network and opens a Windows firewall prompt.
 - **Limits are `LIMITS` in `server/app.js`,** the same for everyone.
 
-## Risks and edge cases stay off the board and out of this repository
+## Risks stay in a private register, out of this repository
 
-This repository is public, and so are its issues, pull requests, review comments and commit messages.
+This repository is public, and so is everything attached to it: issues, pull request titles and bodies, review comments, commit messages, branch names, docs, code comments and test names.
 
-- **Known risks and edge cases live in a private register:** `risk-register.md` in the private repository `kindyj/plannedplates-private`, checked out beside this one at `../plannedplates-private`. Read it before reviewing a pull request or filing anything about security, abuse or an edge case. A risk listed there is not a finding unless the change makes it worse.
-- **Never describe a weakness that is not yet fixed anywhere public:** not in an issue, a pull request body, a review comment, a commit message or a doc. That covers how a limit can be got round, what an attacker would send, and which protection is missing. Write it in the register instead.
-- **A newly found risk or edge case becomes a register row, not an issue.** It becomes a board issue only when the owner says it is to be worked on, or when it is an ordinary bug whose description helps nobody misuse the site. An issue that tracks a fix for a register row has a neutral title ("Harden the sign-in throttle") and a body that says what to build, not how the gap is used.
-- **A review comment on a pull request carries the verdict and the findings that are safe to publish.** A reviewer returns security findings to the session that launched it, which records them in the register. Brief every reviewer with this rule.
+- **The test for what is sensitive:** could a stranger use the description to abuse the site, cost the owner money or reach someone else's data? If yes, it is a risk and it stays private. If no, it is an ordinary bug or edge case and goes on the board as usual. When unsure, treat it as a risk and ask the owner.
+- **Known risks live in a private register:** `risk-register.md` in the private repository `kindyj/plannedplates-private`, checked out beside this one at `../plannedplates-private`. Read it before reviewing a pull request or filing anything about security or abuse. A risk listed there is not a finding unless the change makes it worse. A row marked as not ruled on is known, but is not the owner's decision.
+- **Never describe a weakness publicly until its fix is deployed.** That covers how a limit can be got round, what an attacker would send, and which protection is missing. Write it in the register instead, and never copy the register or its rows into this repository.
+- **A newly found risk becomes a register row, not an issue.** It becomes a board issue only when the owner says it is to be worked on. That issue, the branch and the pull request for the fix have neutral names ("Tighten request handling") and say what to build, not how the gap is used. The fix itself is public once pushed, so keep code comments and test names to what the code does.
+- **A review comment on a pull request carries the verdict and the findings that are safe to publish.** A reviewer returns security findings to the session that launched it, which records them in the register; if such a finding blocks the change, the comment says "Verdict: REQUEST CHANGES" and that the reason was returned privately. Brief every reviewer with this rule.
+- **Public text that already describes an unfixed weakness** is reported to the owner, who decides whether it is edited. Do not edit or delete it unasked: the history keeps the old text, and an edit draws attention.
 - **If the register is not on the machine, stop and say so** rather than reviewing or filing without it.
+- This is separate from the rule at the top that no secret or personal detail goes in a file, a commit message or an issue; both apply.
 
 ## Expo
 
