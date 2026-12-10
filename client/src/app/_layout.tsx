@@ -53,6 +53,7 @@ function Screens() {
       {/* Links from email open these whether or not the person is signed in. */}
       <Stack.Screen name="verify" />
       <Stack.Screen name="reset" />
+      <Stack.Screen name="invite" />
     </Stack>
   );
 }

@@ -21,6 +21,22 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS invitations (
+  id INTEGER PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  invited_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  -- 1 once it is accepted or withdrawn. The row is kept for a day so that
+  -- invitations sent can be counted, and it moves with the person who sent
+  -- it when they change household.
+  closed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS users_household ON users(household_id);
+CREATE INDEX IF NOT EXISTS invitations_household ON invitations(household_id);
+CREATE INDEX IF NOT EXISTS invitations_sender ON invitations(invited_by, created_at);
 CREATE TABLE IF NOT EXISTS email_tokens (
   token_hash TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -122,7 +138,8 @@ export function openDb(path, journalMode = "WAL") {
   db.exec("PRAGMA busy_timeout = 5000");
   if (path !== ":memory:") db.exec(`PRAGMA journal_mode = ${journalMode}`);
   db.exec(SCHEMA);
-  for (const [table, column, definition] of ADDED_COLUMNS) addColumn(db, table, column, definition);
+  for (const [table, column, definition, fill] of ADDED_COLUMNS) addColumn(db, table, column, definition, fill);
+  db.exec(ADDED_INDEXES);
   return db;
 }
 
@@ -130,6 +147,20 @@ export function openDb(path, journalMode = "WAL") {
 // existing table as it is, so each of these is added to it here, once. A new
 // column goes in this list, not in SCHEMA.
 const ADDED_COLUMNS = [
+  // Who made a counted Claude call, so that a person's calls for the day are
+  // theirs whichever household they are in. Empty once that person's account
+  // is deleted. The fourth entry fills the column for the rows already there,
+  // once, when it is added: every household then has one member, who made its calls.
+  [
+    "ai_calls",
+    "user_id",
+    "INTEGER",
+    "UPDATE ai_calls SET user_id = (SELECT min(id) FROM users WHERE users.household_id = ai_calls.household_id) WHERE user_id IS NULL",
+  ],
+  // When the person joined the household they are in, in milliseconds; 0 for
+  // the household they began with. The earliest member is the one who may
+  // remove others.
+  ["users", "joined_at", "INTEGER NOT NULL DEFAULT 0"],
   // The order total from which the household's store delivers free.
   ["households", "order_minimum", "REAL NOT NULL DEFAULT 35 CHECK (order_minimum BETWEEN 1 AND 1000)"],
   // What a counted Claude call was for; each use has its own daily cap.
@@ -142,11 +173,18 @@ const ADDED_COLUMNS = [
   ["plan_entries", "have", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
-function addColumn(db, table, column, definition) {
+// Indexes on added columns, made after the columns are. An index on a column
+// from this list goes here, not in SCHEMA, which runs before the column exists.
+const ADDED_INDEXES = "CREATE INDEX IF NOT EXISTS ai_calls_user_day ON ai_calls(user_id, utc_day);";
+
+
+function addColumn(db, table, column, definition, fill) {
   const present = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
   if (present) return;
   try {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    // Fills the new column for the rows already there, once.
+    if (fill) db.exec(fill);
   } catch (err) {
     // Another process opening the same database added it between the check
     // and here: that is the outcome wanted.

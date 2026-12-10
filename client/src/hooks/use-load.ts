@@ -30,5 +30,10 @@ export function useLoad<T>(load: () => Promise<T>) {
     }, [reload]),
   );
 
-  return { data, setData, error, reload };
+  // Drops the answer of a request already on its way, for when what it read is about to be out of date.
+  const discard = useCallback(() => {
+    latest.current += 1;
+  }, []);
+
+  return { data, setData, error, reload, discard };
 }

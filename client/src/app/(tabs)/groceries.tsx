@@ -1,5 +1,6 @@
-import { useCallback, useState } from 'react';
-import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useFocusEffect } from 'expo-router';
+import { useCallback, useRef, useState } from 'react';
+import { AppState, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { OrdersView } from '@/components/orders';
 import { Body, Button, Card, Check, Chip, Heading, Label, Loading, Notice, Screen, styles as ui } from '@/components/ui';
@@ -13,19 +14,54 @@ type List = { items: GroceryItem[]; extras: GroceryExtra[] };
 
 export default function GroceriesScreen() {
   const theme = useTheme();
-  const { week, weekStartsOn } = useSession();
+  const { user, week, weekStartsOn, refresh } = useSession();
   const [name, setName] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
   const [view, setView] = useState<'list' | 'orders'>('list');
-  const { data, setData, error, reload } = useLoad(useCallback(() => api<List>('GET', `/weeks/${week}/grocery`), [week]));
+  const { data, setData, error, reload, discard } = useLoad(useCallback(() => api<List>('GET', `/weeks/${week}/grocery`), [week]));
+  // Changes of this device that the server has not answered yet.
+  const saving = useRef(0);
+  const shared = user?.shared ?? false;
+
+  // Someone else may be ticking the same list in the shop: while the list is
+  // on screen it is read again every few seconds.
+  // Someone may have joined since this device last asked: when the tab is
+  // opened, and when the app comes back to the front.
+  useFocusEffect(
+    useCallback(() => {
+      const ask = () => refresh().catch(() => {});
+      ask();
+      const listener = AppState.addEventListener('change', (state) => {
+        if (state === 'active') ask();
+      });
+      return () => listener.remove();
+    }, [refresh]),
+  );
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!shared || view !== 'list') return;
+      const timer = setInterval(() => {
+        if (saving.current === 0 && AppState.currentState === 'active') reload();
+      }, 5000);
+      return () => clearInterval(timer);
+    }, [shared, view, reload]),
+  );
 
   // The tick shows at once; the list is read again only if saving it failed.
   function save(next: List, request: Promise<unknown>) {
+    // A read already on its way would put back what this change replaces.
+    discard();
     setData(next);
-    request.catch((err) => {
-      setProblem(err.message);
-      reload();
-    });
+    saving.current += 1;
+    request
+      .catch((err) => {
+        setProblem(err.message);
+        reload();
+      })
+      .finally(() => {
+        saving.current -= 1;
+      });
   }
 
   function toggleItem(item: GroceryItem) {
@@ -49,12 +85,16 @@ export default function GroceriesScreen() {
     const text = name.trim();
     if (!text || !data) return;
     setName('');
+    saving.current += 1;
     try {
       const { extra } = await api<{ extra: GroceryExtra }>('POST', `/weeks/${week}/grocery/extras`, { name: text });
-      setData({ ...data, extras: [...data.extras, extra] });
+      // A read from before the item was added would leave it out; one that already has it is kept.
+      discard();
+      setData((list) => (list && !list.extras.some((e) => e.id === extra.id) ? { ...list, extras: [...list.extras, extra] } : list));
     } catch (err) {
       setProblem((err as Error).message);
     }
+    saving.current -= 1;
   }
 
   const left = data ? [...data.items, ...data.extras].filter((i) => !i.checked).length : 0;

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { View } from 'react-native';
 
 import { Body, Button, Card, Chip, confirm, Field, Heading, Label, Notice, Screen, styles as ui } from '@/components/ui';
+import { HouseholdCard } from '@/components/household';
 import { api } from '@/lib/api';
 import { WEEKDAY_NAMES } from '@/lib/dates';
 import { useSession } from '@/lib/session';
@@ -53,7 +54,9 @@ export default function AccountScreen() {
   }
 
   async function deleteAccount() {
-    const ok = await confirm('Delete your account?', 'Your recipes, plans and grocery lists are deleted for good.', 'Delete');
+    const ok = await confirm('Delete your account?', user!.shared
+        ? 'You leave the household you share. Its recipes, plans and lists stay with the others.'
+        : 'Your recipes, plans and grocery lists are deleted for good.', 'Delete');
     if (!ok) return;
     setBusy(true);
     setProblem(null);
@@ -80,6 +83,7 @@ export default function AccountScreen() {
         )}
         <Notice text={notice} />
       </Card>
+      <HouseholdCard />
       <Card>
         <Label>Week starts on</Label>
         <Body muted>The first day of your plan and grocery list, such as the day you shop.</Body>

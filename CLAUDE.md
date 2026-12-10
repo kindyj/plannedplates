@@ -13,7 +13,7 @@ Weekly meal planner for phones: a week's plan, a recipe library, a grocery list 
 ## Layout
 
 - `server/index.js` reads the environment and starts the server. `server/app.js` holds every route and `LIMITS`. `server/db.js` is the schema. `server/auth.js` is password hashing and tokens. `server/throttle.js` slows password guessing. `server/ingredients.js` reads typed ingredient lines and builds the grocery list; it touches neither the clock nor the database. `server/batches.js` splits a week's list into orders that each reach the delivery minimum; it too touches neither the clock nor the database. `server/suggest.js` is the only file that talks to Claude (meal suggestions on Opus, price estimates on Haiku). `server/mail.js` is the only file that talks to Resend. `server/dates.js` is date arithmetic.
-- `client/src/app/` holds the screens (Expo Router: one file per route). `(tabs)/` holds the four tabs. `client/src/lib/api.ts` is the only place the app calls the server. `client/src/lib/session.tsx` holds who is signed in and the week on screen. `client/src/components/ui.tsx` holds the shared controls.
+- `client/src/app/` holds the screens (Expo Router: one file per route). `(tabs)/` holds the four tabs. `client/src/lib/api.ts` is the only place the app calls the server. `client/src/lib/session.tsx` holds who is signed in and the week on screen. `client/src/components/ui.tsx` holds the shared controls. `client/src/app/invite.tsx` is the screen an invitation link opens.
 - `docs/hosting.md` is how the site is hosted and deployed (Azure behind Cloudflare). Read it before touching Azure, DNS, an app setting or a deploy. `scripts/deploy.sh` deploys; `scripts/set-key.ps1` puts an API key on the host; `azure/origin-access.json` is the rule that only Cloudflare reaches the app.
 - `test/api.test.js` drives the real HTTP API against an in-memory database with email and Claude replaced by stand-ins.
 
@@ -28,12 +28,14 @@ Weekly meal planner for phones: a week's plan, a recipe library, a grocery list 
 
 - **Every query on a household's data filters by `req.household`.** Keep the test "one household cannot read or change another's recipes and plan" passing, and extend it for a new table.
 - **A new table that holds a household's data follows `households` or `users` by `ON DELETE CASCADE`.** A test fails otherwise. Deleting an account must take everything with it (Apple requires in-app account deletion).
+- **A person is in exactly one household, and several people can share one.** Someone joins by accepting an invitation emailed to their address, and what they had before is left behind. Leaving or being removed puts them in a new household of their own. The member who has been in a household longest is the one who may remove others.
+- **A household is deleted in one place, `dissolveIfEmpty` in `server/app.js`,** when its last member leaves it or deletes their account. A person changes household only through `rehome`. What is counted per person by the day (Claude calls, invitations sent) must survive both.
 - **Sign-in is a bearer token, never a cookie.** The iPhone app and the website use the same routes. Only the token's hash is stored.
 - **A day is the device's local date,** sent as `YYYY-MM-DD`. The server never decides what day it is for a plan; the one exception is the daily cap on suggestions, counted by UTC day.
 - **Suggestions start from what the person has on hand and return only the meals it can make,** however few, with no day or meal of the day; nothing is planned until the person places one. A suggested meal is planned as already had, and what it still needs goes on the week's list as added items.
 - **A price or a food-or-household mark the person set is never replaced by an estimate.** Both are remembered per household in `item_facts`.
 - **A Claude call goes through `server/suggest.js`, is counted in `ai_calls` before it is made, and needs a confirmed email.** Open sign-up means anyone can spend the API key.
-- **A column added to a table that already exists goes in `ADDED_COLUMNS` in `server/db.js`,** not in `SCHEMA`. `CREATE TABLE IF NOT EXISTS` leaves the live database's table as it is, so a column written only into `SCHEMA` exists in tests and is missing on the host.
+- **A column added to a table that already exists goes in `ADDED_COLUMNS` in `server/db.js`,** not in `SCHEMA`, and an index on such a column in `ADDED_INDEXES`. `CREATE TABLE IF NOT EXISTS` leaves the live database's table as it is, so a column written only into `SCHEMA` exists in tests and is missing on the host.
 - **A transaction is one synchronous call** (`transaction()` in `server/db.js`), never held open across an `await`.
 - **Every server a test starts listens on `127.0.0.1`.** With no host it is reachable from the local network and opens a Windows firewall prompt.
 - **Limits are `LIMITS` in `server/app.js`,** the same for everyone.
