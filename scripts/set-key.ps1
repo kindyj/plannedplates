@@ -1,9 +1,11 @@
 # Puts an API key into the live app's settings on Azure (web app
 # "plannedplates", resource group "plannedplates").
 #
-# Run it yourself in a PowerShell window:
-#     D:\Projects\plannedplates\scripts\set-key.ps1 Anthropic
-#     D:\Projects\plannedplates\scripts\set-key.ps1 Resend
+# Run it yourself, with PowerShell 7, as its own process:
+#     pwsh -NoProfile -File D:\Projects\plannedplates\scripts\set-key.ps1 Anthropic
+#     pwsh -NoProfile -File D:\Projects\plannedplates\scripts\set-key.ps1 Resend
+# Its own process means nothing the script held is left in your session when
+# it ends. Windows PowerShell 5.1 refuses to run script files on this machine.
 #
 # Anthropic sets ANTHROPIC_API_KEY (meal suggestions). Resend sets
 # RESEND_API_KEY and MAIL_FROM (sign-up and password emails).
@@ -21,8 +23,8 @@
 #      printing either.
 #   4. Waits until the site answers again.
 #
-# Do NOT deploy until this script says the site is answering (docs/hosting.md:
-# no deploy within 5 minutes of a setting change).
+# Do NOT deploy for 5 minutes after this script saves the setting
+# (docs/hosting.md).
 
 param(
     [Parameter(Mandatory = $true, Position = 0)]
@@ -69,19 +71,48 @@ function Invoke-Az([string[]]$azArgs, [string]$secret) {
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'   # az writes warnings to stderr
     try {
-        $out = (& $azPython -IBm azure.cli @azArgs 2>&1 | Out-String)
+        $all = @(& $azPython -IBm azure.cli @azArgs 2>&1)
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $old
     }
+    # What az printed, apart from what it wrote to its error stream: a warning
+    # there must not be mistaken for the answer.
+    $out = ($all | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | Out-String)
     if ($secret) { $out = $out.Replace($secret, '[the key]') }
-    if ($code -ne 0) { throw "az $($azArgs[0..2] -join ' ') failed:`n$out" }
+    if ($code -ne 0) {
+        $said = ($all | Out-String)
+        if ($secret) {
+            $said = $said.Replace($secret, '[the key]')
+            # PowerShell can shorten a long line, leaving part of the key that
+            # the replacement above no longer matches.
+            $piece = [Math]::Min(8, $secret.Length)
+            if ($said.Contains($secret.Substring(0, $piece)) -or $said.Contains($secret.Substring($secret.Length - $piece))) {
+                $said = '[what az said is withheld: it held part of the key]'
+            }
+        }
+        throw "az $($azArgs[0..2] -join ' ') failed:`n$said"
+    }
     return $out
 }
 
-function Get-Status($err) {
-    if ($err.Exception.Response) { return [int]$err.Exception.Response.StatusCode }
-    return $null
+# Sends one request and returns its status and body. HttpClient does not throw
+# on an error status. Invoke-RestMethod does, and on PowerShell 7 the error it
+# records holds the request's headers, the key among them, where Get-Error
+# prints them for as long as the session lives.
+Add-Type -AssemblyName System.Net.Http
+function Send-Probe([string]$uri, [hashtable]$headers) {
+    $client = [System.Net.Http.HttpClient]::new()
+    $client.Timeout = [TimeSpan]::FromSeconds(30)
+    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $uri)
+    try {
+        foreach ($name in $headers.Keys) { [void]$request.Headers.TryAddWithoutValidation($name, [string]$headers[$name]) }
+        $response = $client.SendAsync($request).GetAwaiter().GetResult()
+        return @{ Status = [int]$response.StatusCode; Body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() }
+    } finally {
+        $request.Dispose()
+        $client.Dispose()
+    }
 }
 
 # --- Signed in to Azure? ---------------------------------------------------
@@ -99,27 +130,18 @@ if (-not $key.StartsWith($prefix, [StringComparison]::Ordinal)) {
 # --- 1. Does the provider accept it? ---------------------------------------
 Write-Host "Asking $Provider whether the key works..."
 if ($Provider -eq 'Anthropic') {
-    try {
-        Invoke-RestMethod -Uri 'https://api.anthropic.com/v1/models?limit=1' -Headers @{
-            'x-api-key'         = $key
-            'anthropic-version' = '2023-06-01'
-        } | Out-Null
-    } catch {
-        throw "Anthropic did not accept the key (HTTP $(Get-Status $_)). Nothing was changed."
+    $answer = Send-Probe 'https://api.anthropic.com/v1/models?limit=1' @{ 'x-api-key' = $key; 'anthropic-version' = '2023-06-01' }
+    if ($answer.Status -ne 200) {
+        throw "Anthropic did not accept the key (HTTP $($answer.Status)). Nothing was changed."
     }
 } else {
-    # A key that may only send cannot read anything, so the probe is an email
-    # with nothing in it: Resend checks the key first, then rejects the empty
-    # email with 422. No email is sent.
-    $status = 200
-    try {
-        Invoke-RestMethod -Method Post -Uri 'https://api.resend.com/emails' -ContentType 'application/json' `
-            -Headers @{ Authorization = "Bearer $key" } -Body '{}' | Out-Null
-    } catch {
-        $status = Get-Status $_
-    }
-    if ($status -ne 422) {
-        throw "Resend did not accept the key (HTTP $status, expected 422 for an empty email). Nothing was changed."
+    # Listing domains: a full-access key gets 200. A key that may only send is
+    # a real key that may not read, and Resend says so with 401 and the error
+    # name restricted_api_key. A key Resend does not know gets neither.
+    $answer = Send-Probe 'https://api.resend.com/domains' @{ Authorization = "Bearer $key" }
+    $sendOnly = ($answer.Status -eq 401 -and $answer.Body -match 'restricted_api_key')
+    if ($answer.Status -ne 200 -and -not $sendOnly) {
+        throw "Resend did not accept the key (HTTP $($answer.Status)). Nothing was changed."
     }
 }
 Write-Host '  It works.'
@@ -169,6 +191,7 @@ $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("plannedplates-key-" + [guid
 try {
     [System.IO.File]::WriteAllText($tmp, '{}', [System.Text.UTF8Encoding]::new($false))
     icacls $tmp /inheritance:r /grant:r "${env:USERNAME}:(R,W)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not make the temporary file private. Nothing was changed.' }
     $settings = @{ $setting = $key } + $extra
     [System.IO.File]::WriteAllText($tmp, ($settings | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new($false))
 
@@ -207,4 +230,5 @@ if (-not $up) {
 }
 
 Write-Host ''
-Write-Host "Done. The site is answering and is using the new $Provider key."
+Write-Host "Done. The $Provider key is saved and the site is answering."
+Write-Host 'Do not deploy for 5 minutes: the app and its build service are still restarting.'
