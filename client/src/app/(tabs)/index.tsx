@@ -24,9 +24,9 @@ export default function PlanScreen() {
   }
 
   async function toggleHave(entry: Entry) {
-    const changed = { ...entry, have: !entry.have };
-    setData({ entries: entries.map((e) => (e.id === entry.id ? changed : e)) });
-    await api('PUT', `/plan/${entry.id}`, changed).catch((err) => setProblem(err.message));
+    const have = !entry.have;
+    setData({ entries: entries.map((e) => (e.id === entry.id ? { ...e, have } : e)) });
+    await api('PUT', `/plan/${entry.id}/have`, { have }).catch((err) => setProblem(err.message));
     reload();
   }
 

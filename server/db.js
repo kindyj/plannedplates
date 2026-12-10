@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS plan_entries (
   note TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS plan_household_date ON plan_entries(household_id, date);
+CREATE INDEX IF NOT EXISTS plan_household_recipe ON plan_entries(household_id, recipe_id);
+CREATE INDEX IF NOT EXISTS plan_recipe ON plan_entries(recipe_id);
 
 CREATE TABLE IF NOT EXISTS grocery_checks (
   household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
@@ -112,7 +114,14 @@ const ADDED_COLUMNS = [
 
 function addColumn(db, table, column, definition) {
   const present = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
-  if (!present) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  if (present) return;
+  try {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  } catch (err) {
+    // Another process opening the same database added it between the check
+    // and here: that is the outcome wanted.
+    if (!/duplicate column name/i.test(err.message)) throw err;
+  }
 }
 
 // Runs fn inside one transaction. fn must be synchronous: a transaction held

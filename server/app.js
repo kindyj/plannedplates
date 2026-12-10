@@ -17,6 +17,8 @@ export const LIMITS = {
   extrasPerWeek: 200,
   aiCallsPerDay: 5,
   aiSlotsPerCall: 14,
+  // How many of a household's newest typed meals are searched for names to offer again.
+  titlesLookedBack: 1000,
 };
 
 const VERIFY_HOURS = 48;
@@ -63,6 +65,12 @@ const EntryBody = z.object({
   role: z.enum(["main", "side"]).default("main"),
   // Keeps the meal on the plan and off the grocery list.
   have: z.boolean().default(false),
+});
+
+// A side added in the same request as its dinner.
+const SideBody = z.object({
+  recipe_id: z.number().int().positive().nullable().default(null),
+  title: text(120).default(""),
 });
 
 const ENTRY_COLUMNS = "id, date, slot, recipe_id, title, note, role, have";
@@ -405,9 +413,17 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     res.json({ start, entries: entriesBetween(req.household, start, addDays(start, 6)) });
   });
 
+  // Adds a meal and, when one is given, its side: both or neither.
   api.post("/plan", (req, res) => {
-    const entry = resolveEntry(req, parse(EntryBody, req.body));
-    res.status(201).json({ entry: addEntry(req.household, entry) });
+    const body = parse(EntryBody.extend({ side: SideBody.optional() }), req.body);
+    const { side: sideBody, ...mealBody } = body;
+    const entry = resolveEntry(req, mealBody);
+    const side = sideBody && resolveEntry(req, { ...mealBody, ...sideBody, note: "", role: "side", have: false });
+    const added = transaction(db, () => ({
+      entry: addEntry(req.household, entry),
+      ...(side && { side: addEntry(req.household, side) }),
+    }));
+    res.status(201).json(added);
   });
 
   api.put("/plan/:id", (req, res) => {
@@ -417,6 +433,16 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
         `UPDATE plan_entries SET date = ?, slot = ?, recipe_id = ?, title = ?, note = ?, role = ?, have = ? WHERE id = ? AND household_id = ? RETURNING ${ENTRY_COLUMNS}`,
       )
       .get(entry.date, entry.slot, entry.recipe_id, entry.title, entry.note, entry.role, entry.have ? 1 : 0, Number(req.params.id), req.household);
+    if (!updated) throw new HttpError(404, "That meal was not found.");
+    res.json({ entry: entryOut(updated) });
+  });
+
+  // Marks a meal as already had, or not, and changes nothing else about it.
+  api.put("/plan/:id/have", (req, res) => {
+    const body = parse(z.object({ have: z.boolean() }), req.body);
+    const updated = db
+      .prepare(`UPDATE plan_entries SET have = ? WHERE id = ? AND household_id = ? RETURNING ${ENTRY_COLUMNS}`)
+      .get(body.have ? 1 : 0, Number(req.params.id), req.household);
     if (!updated) throw new HttpError(404, "That meal was not found.");
     res.json({ entry: entryOut(updated) });
   });
@@ -436,8 +462,10 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
   api.get("/plan/titles", (req, res) => {
     const titles = db
       .prepare(
-        `SELECT title, role FROM plan_entries WHERE household_id = ? AND recipe_id IS NULL
-         GROUP BY lower(title), role ORDER BY max(id) DESC LIMIT 200`,
+        `SELECT title, role FROM (
+           SELECT id, title, role FROM plan_entries WHERE household_id = ? AND recipe_id IS NULL
+           ORDER BY id DESC LIMIT ${LIMITS.titlesLookedBack}
+         ) GROUP BY lower(title), role ORDER BY max(id) DESC LIMIT 200`,
       )
       .all(req.household);
     res.json({ titles });

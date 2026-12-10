@@ -194,6 +194,9 @@ test("one household cannot read or change another's recipes and plan", async () 
 
   await call("POST", "/plan", { token: owner.token, body: { date: "2026-12-08", slot: "dinner", title: "Secret pizza" } });
   assert.deepEqual((await call("GET", "/plan/titles", { token: other.token })).body.titles, []);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/grocery", { token: other.token })).body.items, []);
+  assert.equal((await call("PUT", `/plan/${entry.id}/have`, { token: other.token, body: { have: true } })).status, 404);
+  assert.equal((await call("GET", "/weeks/2026-12-07", { token: owner.token })).body.entries[0].have, false);
   const theirs = (await call("POST", "/recipes", { token: other.token, body: { title: "Theirs" } })).body.recipe;
   assert.equal((await call("PUT", `/plan/${entry.id}/recipe`, { token: other.token, body: { recipe_id: theirs.id } })).status, 404);
   assert.equal((await call("PUT", `/plan/${entry.id}/recipe`, { token: owner.token, body: { recipe_id: theirs.id } })).status, 404);
@@ -284,9 +287,10 @@ test("a typed meal is a grocery item for its day, until it is marked as already 
     ["Frozen pizza", "frozen", null, ["Tuesday dinner", "Friday dinner"]],
   ]);
 
-  const had = await call("PUT", `/plan/${pizza.id}`, { token, body: { ...pizza, have: true } });
-  assert.equal(had.body.entry.have, true);
-  await call("PUT", `/plan/${planned.id}`, { token, body: { ...planned, have: true } });
+  const had = await call("PUT", `/plan/${pizza.id}/have`, { token, body: { have: true } });
+  assert.deepEqual([had.body.entry.have, had.body.entry.title, had.body.entry.date], [true, "Frozen pizza", "2026-12-08"]);
+  await call("PUT", `/plan/${planned.id}/have`, { token, body: { have: true } });
+  assert.equal((await call("GET", "/weeks/2026-12-07", { token })).body.entries.find((e) => e.id === planned.id).recipe_id, chili.id);
   assert.deepEqual(await names(), [["frozen pizza", "frozen", null, ["Friday dinner"]]]);
 
   const copied = (await call("POST", "/weeks/2026-12-14/copy", { token, body: { from: "2026-12-07" } })).body.entries;
@@ -295,8 +299,10 @@ test("a typed meal is a grocery item for its day, until it is marked as already 
 
 test("dinner can have a side, typed names are offered again, and a typed meal can become a recipe", async () => {
   const { token } = await signUp();
-  await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", title: "Meatloaf" } });
-  const side = (await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", title: "Green beans", role: "side" } })).body.entry;
+  const both = await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", title: "Meatloaf", side: { title: "Green beans" } } });
+  assert.equal(both.status, 201);
+  const side = both.body.side;
+  assert.deepEqual([side.role, side.date, side.slot], ["side", "2026-12-07", "dinner"]);
   await call("POST", "/plan", { token, body: { date: "2026-12-08", slot: "dinner", title: "meatloaf" } });
   assert.equal((await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", title: "x", role: "dessert" } })).status, 400);
 
@@ -311,6 +317,30 @@ test("dinner can have a side, typed names are offered again, and a typed meal ca
   assert.deepEqual([linked.title, linked.recipe_id, linked.role, linked.date], ["Garlicky green beans", recipe.id, "side", "2026-12-07"]);
   const list = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body.items.map((i) => i.name);
   assert.deepEqual(list, ["green beans", "Meatloaf"]);
+});
+
+test("a dinner and its side are added together or not at all", async () => {
+  const { token } = await signUp();
+  for (let i = 0; i < LIMITS.entriesPerDay - 1; i++) {
+    await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "snack", title: `Snack ${i}` } });
+  }
+  const full = await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", title: "Roast", side: { title: "Peas" } } });
+  assert.equal(full.status, 400);
+  const titles = (await call("GET", "/weeks/2026-12-07", { token })).body.entries.map((e) => e.title);
+  assert.equal(titles.includes("Roast"), false, "the dinner is not left behind when its side does not fit");
+  assert.equal((await call("POST", "/plan", { token, body: { date: "2026-12-08", slot: "dinner", title: "Roast", side: {} } })).status, 400);
+});
+
+test("names offered again come from the newest typed meals only", async () => {
+  const { token } = await signUp();
+  const household = db.prepare("SELECT household_id AS id FROM users ORDER BY id DESC LIMIT 1").get().id;
+  await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", title: "Long ago" } });
+  const insert = db.prepare("INSERT INTO plan_entries (household_id, date, slot, title) VALUES (?, '2026-01-01', 'dinner', 'Recent')");
+  for (let i = 0; i < LIMITS.titlesLookedBack; i++) insert.run(household);
+  const titles = (await call("GET", "/plan/titles", { token })).body.titles;
+  assert.deepEqual(titles.map((t) => t.title), ["Recent"]);
+  const plan = db.prepare("EXPLAIN QUERY PLAN SELECT id FROM plan_entries WHERE household_id = ? AND recipe_id IS NULL ORDER BY id DESC LIMIT 5").all(household);
+  assert.match(plan.map((row) => row.detail).join(" "), /plan_household_recipe/);
 });
 
 test("a database from the first version gains the plan's new columns when it is opened", () => {

@@ -39,8 +39,8 @@ export default function AddMealScreen() {
     setBusy(true);
     setProblem(null);
     try {
-      await api('POST', '/plan', { date, slot, ...mainMeal });
-      if (sideMeal) await api('POST', '/plan', { date, slot, role: 'side', ...sideMeal });
+      // One request, so a dinner is never saved without the side picked with it.
+      await api('POST', '/plan', { date, slot, ...mainMeal, ...(sideMeal && { side: sideMeal }) });
       leave('/');
     } catch (err) {
       setProblem((err as Error).message);
@@ -68,6 +68,7 @@ export default function AddMealScreen() {
         recipes={recipes}
         titles={titles}
         autoFocus
+        onSubmit={add}
       />
       {slot === 'dinner' && (
         <MealPicker
@@ -78,6 +79,7 @@ export default function AddMealScreen() {
           onPick={setSide}
           recipes={recipes}
           titles={titles}
+          onSubmit={add}
         />
       )}
 
@@ -96,11 +98,12 @@ type PickerProps = {
   recipes: RecipeSummary[];
   titles: PastTitle[];
   autoFocus?: boolean;
+  onSubmit: () => void;
 };
 
 // A text field with the household's earlier names and recipes offered under
 // it. Tapping one fills the field; typing again lets go of a picked recipe.
-function MealPicker({ label, placeholder, role, picked, onPick, recipes, titles, autoFocus }: PickerProps) {
+function MealPicker({ label, placeholder, role, picked, onPick, recipes, titles, autoFocus, onSubmit }: PickerProps) {
   const words = picked.text.trim().toLowerCase();
   const settled = picked.recipeId != null;
   // The main dish lists every recipe before anything is typed. A side waits
@@ -121,6 +124,7 @@ function MealPicker({ label, placeholder, role, picked, onPick, recipes, titles,
         maxLength={120}
         autoFocus={autoFocus}
         returnKeyType="done"
+        onSubmitEditing={onSubmit}
       />
       {settled && <Body muted>One of your recipes: its ingredients go on the grocery list.</Body>}
       {(before.length > 0 || matches.length > 0) && (

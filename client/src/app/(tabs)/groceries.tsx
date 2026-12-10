@@ -71,7 +71,7 @@ export default function GroceriesScreen() {
 
       {data?.items.length === 0 && (
         <Card>
-          <Body>Nothing from recipes yet.</Body>
+          <Body>Nothing from this week’s meals yet.</Body>
           <Body muted>Plan a recipe this week and its ingredients appear here, added up.</Body>
         </Card>
       )}
