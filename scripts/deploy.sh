@@ -7,6 +7,11 @@ export MSYS_NO_PATHCONV=1   # keeps Git Bash from rewriting az arguments that st
 GROUP=plannedplates
 APP=plannedplates
 
+if [ "$(git rev-parse --abbrev-ref HEAD)" != "main" ]; then
+  echo "Not on main. Only reviewed, merged code is deployed." >&2
+  exit 1
+fi
+
 if [ -n "$(git status --porcelain)" ]; then
   echo "Uncommitted changes. A deploy sends HEAD, so commit or stash first." >&2
   exit 1

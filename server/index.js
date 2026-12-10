@@ -22,7 +22,7 @@ for (const fake of ["FAKE_MAIL", "FAKE_AI"]) {
 }
 
 mkdirSync(dataDir, { recursive: true });
-const db = openDb(join(dataDir, "plannedplates.db"), env.SQLITE_JOURNAL);
+const db = openDb(join(dataDir, "plannedplates.db"), env.SQLITE_JOURNAL || undefined);
 
 const mailer = createMailer({
   resendKey: env.RESEND_API_KEY,

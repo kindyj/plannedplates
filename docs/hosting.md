@@ -6,7 +6,7 @@ The site runs on Azure App Service behind Cloudflare. Set up on 2026-12-09.
 
 - Web app **`plannedplates`** in resource group **`plannedplates`** (Central US), Linux, Node 22. It runs on the plan `asp-certdrill` in resource group `Database`, shared with the owner's other apps by the owner's decision, so it shares that plan's CPU and memory.
 - **https://plannedplates.com** reaches the app through Cloudflare's proxy. Two DNS records at Cloudflare do it: a TXT record `asuid` holding the app's domain verification id (`az webapp show -g plannedplates -n plannedplates --query customDomainVerificationId -o tsv`), which proves ownership to Azure, and a proxied CNAME at the root to `plannedplates.azurewebsites.net`. Visitors get Cloudflare's certificate; Azure has the hostname attached and holds no certificate for it.
-- **Only Cloudflare can reach the app.** The web app's access restrictions allow Cloudflare's published address ranges and deny everything else, so https://plannedplates.azurewebsites.net answers 403. Test the live site through https://plannedplates.com. The rules are `azure/origin-access.json`, applied with: `az rest --method patch --url "https://management.azure.com/subscriptions/<sub>/resourceGroups/plannedplates/providers/Microsoft.Web/sites/plannedplates/config/web?api-version=2023-12-01" --body @azure/origin-access.json`.
+- **Only Cloudflare can reach the app.** The web app's access restrictions allow Cloudflare's published address ranges and deny everything else, so https://plannedplates.azurewebsites.net answers 403 (read back on 2026-12-10: 22 allow rules, default action Deny, and `curl` got a 403). **Check this after any change to the app's networking**: `curl -s -o /dev/null -w "%{http_code}" https://plannedplates.azurewebsites.net/` must print 403. Test the live site through https://plannedplates.com. The rules are `azure/origin-access.json`, applied with: `az rest --method patch --url "https://management.azure.com/subscriptions/<sub>/resourceGroups/plannedplates/providers/Microsoft.Web/sites/plannedplates/config/web?api-version=2023-12-01" --body @azure/origin-access.json`.
 - The sign-in throttle depends on that lock: `VISITOR_HEADER=cf-connecting-ip` makes the server count attempts by the address Cloudflare names, and a visitor who could reach the app directly could write any address in that header.
 - The ranges in `azure/origin-access.json` were copied from cloudflare.com/ips on 2026-12-01 and nothing refreshes them. If Cloudflare adds a range, visitors arriving through it get a 403 until it is added.
 
@@ -29,4 +29,5 @@ The site runs on Azure App Service behind Cloudflare. Set up on 2026-12-09.
 ## Not in place yet
 
 - No backup of the database (issue #2).
-- Nothing removes files deleted from the repository off the host.
+- Whether a deploy removes files deleted from the repository off the host has not been checked.
+- The server believes `VISITOR_HEADER` from any connection (issue #12); the access rules above are the only thing that stops a faked one.
