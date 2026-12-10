@@ -763,11 +763,13 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       db.prepare("SELECT name, price, price_by, kind, kind_by FROM item_facts WHERE household_id = ?").all(household).map((f) => [f.name, f]),
     );
     const line = (key, group, item, day) => {
-      const fact = facts.get(factKey(item.name));
+      const named = factKey(item.name);
+      const fact = facts.get(named);
       return {
         key,
         keys: [key],
         group,
+        fact: named,
         name: item.name,
         quantity: item.quantity ?? null,
         unit: item.unit ?? "",
@@ -787,7 +789,17 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     ].filter((item) => !item.checked);
   }
 
-  const labelled = (item) => ({ ...item, label: ingredientLabel(item) });
+  // A line as the client is sent it.
+  const labelled = (item) => ({
+    key: item.key,
+    keys: item.keys,
+    name: item.name,
+    label: ingredientLabel(item),
+    day: item.day,
+    price: item.price,
+    price_set: item.price_set,
+    kind: item.kind,
+  });
 
   api.get("/weeks/:start/orders", (req, res) => {
     const start = weekStart(req);
@@ -811,7 +823,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       orders: orders.map((order) => ({ ...order, items: order.items.map(labelled) })),
       ordered: mergeLines(lines.filter((item) => placed.has(item.key))).map(labelled),
       // How many different things have no price or kind yet.
-      unknown: new Set(lines.filter((item) => !item.known).map((item) => factKey(item.name))).size,
+      unknown: new Set(lines.filter((item) => !item.known).map((item) => item.fact)).size,
     });
   });
 
@@ -884,7 +896,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     if (!req.user.email_verified_at) throw new HttpError(403, "Confirm your email address to estimate prices.");
     const unknown = new Map();
     for (const item of orderLines(req.household, start)) {
-      if (!item.known && !unknown.has(factKey(item.name))) unknown.set(factKey(item.name), ingredientLabel(item));
+      if (!item.known && !unknown.has(item.fact)) unknown.set(item.fact, ingredientLabel(item));
     }
     const asked = [...unknown].slice(0, LIMITS.itemsPerPriceCall);
     if (asked.length === 0) return res.json({ estimated: 0 });

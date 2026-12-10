@@ -636,7 +636,7 @@ test("a week's list holds a limited number of ticks", async () => {
 
 test("a week's list is split into orders that each reach the target, first day and household items first", () => {
   const days = ["2026-12-09", "2026-12-10", "2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-15"];
-  const food = (name, day, price, group = name) => ({ key: `${name}@${day}`, keys: [`${name}@${day}`], group, name, day, price, kind: "food", quantity: 2 });
+  const food = (name, day, price, group = name, quantity = 2) => ({ key: `${group}@${day}`, keys: [`${group}@${day}`], group, fact: name, name, day, price, kind: "food", quantity });
   const house = (name, day, price) => ({ ...food(name, day, price), kind: "household" });
   const split = (items) => buildOrders({ days, items, minimum: 35, target: 40 }).map((o) => [o.days.map((d) => d.slice(8)), o.items.map((i) => i.name), o.total, o.short]);
 
@@ -672,6 +672,17 @@ test("a week's list is split into orders that each reach the target, first day a
   // The same thing cooked on several days is bought once in an order: one line, priced once.
   const eggs = buildOrders({ days, items: days.slice(0, 5).map((day) => food("eggs", day, 4, "egg")), minimum: 35, target: 40 });
   assert.deepEqual(eggs.map((o) => [o.items.length, o.items[0].quantity, o.items[0].keys.length, o.total, o.short]), [[1, 10, 5, 4, true]]);
+  // A day that gives no amount leaves the amount of the others.
+  assert.equal(buildOrders({ days, items: [food("eggs", days[0], 4, "egg", null), food("eggs", days[1], 4, "egg", 12)], minimum: 35, target: 40 })[0].items[0].quantity, 12);
+  // The same name in two units is two lines but one purchase: flour by the cup and by the
+  // spoon is one bag, so $30 of flour lines and a $20 roast do not make an order of $50.
+  const flour = buildOrders({
+    days,
+    items: [food("flour", days[0], 15, "flour|cup"), food("flour", days[0], 15, "flour|tbsp"), food("roast", days[0], 20), food("fish", days[1], 30)],
+    minimum: 35,
+    target: 40,
+  });
+  assert.deepEqual(flour.map((o) => [o.items.length, o.total]), [[4, 65]]);
   // An order between the minimum and the target is not short.
   assert.equal(buildOrders({ days, items: [food("roast", days[0], 37)], minimum: 35, target: 40 })[0].short, false);
 });
@@ -759,7 +770,7 @@ test("prices are estimated once, corrected by the person, and the week's orders 
   const keys = week.orders[0].items.filter((i) => i.name !== "Steak").flatMap((i) => i.keys);
   // A key that is not on the week's list is not stored.
   await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: ["not on the list"], placed: true } });
-  assert.deepEqual((await orders()).ordered, []);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM grocery_ordered").get().n, 0);
   assert.equal((await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys, placed: true } })).status, 200);
   week = await orders();
   assert.deepEqual(week.ordered.map((i) => i.label).sort(), ["2 can black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza"]);
@@ -817,4 +828,36 @@ test("one household cannot read or change another's prices and orders", async ()
   await call("PUT", "/weeks/2026-12-07/orders/placed", { token: theirs.token, body: { keys: [key], placed: false } });
   assert.equal((await call("GET", "/weeks/2026-12-07/orders", { token: mine.token })).body.ordered.length, 1);
   assert.equal((await call("GET", "/weeks/2026-12-07/orders")).status, 401);
+});
+
+test("a price call asks about a limited number of items, and remembered items have a limit", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  const lines = Array.from({ length: LIMITS.ingredientsPerRecipe }, (_, n) => `1 jar thing number ${n}`).join("\n");
+  for (const [title, date] of [["Big pot", "2026-12-07"], ["Other pot", "2026-12-08"]]) {
+    const text = title === "Big pot" ? lines : lines.replaceAll("thing", "item");
+    const recipe = (await call("POST", "/recipes", { token, body: { title, ingredients_text: text } })).body.recipe;
+    await call("POST", "/plan", { token, body: { date, slot: "dinner", recipe_id: recipe.id, title } });
+  }
+  const first = await call("POST", "/weeks/2026-12-07/orders/estimate", { token });
+  assert.equal(priceCalls.at(-1).length, LIMITS.itemsPerPriceCall);
+  assert.equal(first.body.estimated, LIMITS.itemsPerPriceCall);
+
+  // With the household at its limit of remembered items, an estimate saves what fits and no more.
+  const household = db.prepare("SELECT household_id AS id FROM users WHERE email = ?").get(person.email).id;
+  const known = db.prepare("SELECT count(*) AS n FROM item_facts WHERE household_id = ?").get(household).n;
+  const fill = db.prepare("INSERT INTO item_facts (household_id, name, price, kind) VALUES (?, ?, 1, 'food')");
+  for (let n = known; n < LIMITS.itemFacts - 3; n++) fill.run(household, `filler ${n}`);
+  assert.equal((await call("POST", "/weeks/2026-12-07/orders/estimate", { token })).body.estimated, 3);
+  assert.equal((await call("PUT", "/items/fact", { token, body: { name: "One more", price: 2 } })).status, 400);
+  assert.equal((await call("PUT", "/items/fact", { token, body: { name: "filler 500", price: 2 } })).status, 200, "a remembered item can still be corrected");
+
+  // Marks as ordered have a limit for the week.
+  const keys = (await call("GET", "/weeks/2026-12-07/orders", { token })).body.orders.flatMap((o) => o.items.flatMap((i) => i.keys));
+  assert.equal(keys.length, 200);
+  const mark = db.prepare("INSERT INTO grocery_ordered (household_id, week_start, key) VALUES (?, '2026-12-08', ?)");
+  for (let n = 0; n < LIMITS.ticksPerWeek - 1; n++) mark.run(household, `old mark ${n}`);
+  assert.equal((await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: keys.slice(0, 2), placed: true } })).status, 400);
+  assert.equal((await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: keys.slice(0, 1), placed: true } })).status, 200);
 });

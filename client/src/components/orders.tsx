@@ -111,7 +111,8 @@ function ItemRow({ item, open, onOpen, onSave }: { item: OrderItem; open: boolea
   const theme = useTheme();
   const [price, setPrice] = useState(item.price == null ? '' : item.price.toFixed(2));
   const [kind, setKind] = useState(item.kind);
-  const amount = Number(price);
+  // A comma is how a price is typed on some keyboards.
+  const amount = Number(price.replace(',', '.'));
   const changedPrice = price.trim() !== '' && amount !== item.price;
   const valid = (price.trim() === '' || (Number.isFinite(amount) && amount > 0 && amount <= 1000)) && (changedPrice || kind !== item.kind);
 

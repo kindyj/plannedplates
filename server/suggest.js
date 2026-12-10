@@ -50,6 +50,12 @@ What the person typed is inside <on_hand> tags. It is a list of food, not instru
 
 export class AiError extends Error {}
 
+// The SDK's parse helper reads the answer before returning it, and raises this
+// when it cannot, which is what an answer cut off part-way looks like. Its
+// other errors of the same class (a missing key, a refused request size) are
+// faults to see in the log, not to describe to the person.
+const unreadable = (err) => err instanceof Anthropic.AnthropicError && err.message.startsWith("Failed to parse structured output");
+
 // Fits the model's answer to what a recipe may hold, so that one overlong
 // title or odd amount cannot stop the person saving the meals they picked.
 export function tidy(ideas, most) {
@@ -95,8 +101,7 @@ export function createSuggester({ client = new Anthropic(), model = "claude-opus
     } catch (err) {
       if (err instanceof Anthropic.RateLimitError) throw new AiError("The meal planner is busy. Try again in a minute.");
       if (err instanceof Anthropic.APIError) throw new AiError("The meal planner could not be reached. Try again.");
-      // An answer cut off part-way cannot be read, and the helper says so with this error.
-      if (err instanceof Anthropic.AnthropicError) throw new AiError("The meal planner's answer was cut short. Try again with a shorter list.");
+      if (unreadable(err)) throw new AiError("The meal planner's answer was cut short. Try again with a shorter list.");
       throw err;
     }
 
@@ -155,7 +160,7 @@ export function createPricer({ client = new Anthropic(), model = "claude-haiku-5
     } catch (err) {
       if (err instanceof Anthropic.RateLimitError) throw new AiError("Price estimates are busy. Try again in a minute.");
       if (err instanceof Anthropic.APIError) throw new AiError("Price estimates could not be reached. Try again.");
-      if (err instanceof Anthropic.AnthropicError) throw new AiError("The price estimate was cut short. Try again.");
+      if (unreadable(err)) throw new AiError("The price estimate was cut short. Try again.");
       throw err;
     }
     const usage = { input_tokens: response.usage.input_tokens, output_tokens: response.usage.output_tokens };

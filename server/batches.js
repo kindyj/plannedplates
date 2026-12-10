@@ -22,23 +22,33 @@ export function mergeLines(items) {
       merged.set(item.group, { ...item, keys: [...item.keys] });
     } else {
       known.keys.push(...item.keys);
-      known.quantity = known.quantity == null || item.quantity == null ? null : known.quantity + item.quantity;
+      // A day with no amount adds nothing to the amount shown.
+      if (item.quantity != null) known.quantity = (known.quantity ?? 0) + item.quantity;
     }
   }
   return [...merged.values()];
 }
 
-// The price of an item is the price of buying it once, so a merged line
-// counts once however many days it covers. That can only undercount an order,
-// which makes it take more food, never leaves it short.
+// A remembered price is the price of buying the thing once, and it is kept
+// per name (`fact`). So within an order a name is counted once, however many
+// days or units it is listed in. That can only undercount an order, which
+// makes it take more food, never leaves it short.
 function total(items) {
-  return cents(mergeLines(items).reduce((sum, item) => sum + (item.price ?? 0), 0));
+  const counted = new Set();
+  let sum = 0;
+  for (const item of items) {
+    if (counted.has(item.fact)) continue;
+    counted.add(item.fact);
+    sum += item.price ?? 0;
+  }
+  return cents(sum);
 }
 
 // `days` are the week's dates in order. Each item has a `price` (null when not
 // known yet), a `kind` ("food" or "household"), the `day` it is needed (null
 // when it belongs to no day), a `group` shared by lines for the same thing on
-// different days, the `keys` it is marked as ordered by, and a `quantity`.
+// different days, the `fact` its price is remembered under, the `keys` it is
+// marked as ordered by, and a `quantity`.
 //
 // The first order holds the first day's food, every household item and
 // everything that belongs to no day. An order below `target` takes the next
