@@ -530,7 +530,7 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     const { week, meals } = parse(Accepted, req.body);
     const days = weekDates(week);
     if (meals.some((meal) => !days.includes(meal.date))) throw new HttpError(400, "Those days are not in this week.");
-    const toBuy = meals.flatMap((meal) => meal.ingredients.filter((row) => !row.on_hand).map(ingredientLabel));
+    const toBuy = meals.flatMap((meal) => meal.ingredients.filter((row) => !row.on_hand).map((row) => ingredientLabel(row).slice(0, 120)));
 
     const entries = transaction(db, () => {
       const extras = db

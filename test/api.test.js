@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 import { createApp, LIMITS, TITLES_SQL } from "../server/app.js";
+import { tidy } from "../server/suggest.js";
 import { openDb } from "../server/db.js";
 
 // Drives the real HTTP API against an in-memory database, with email and the
@@ -432,10 +433,24 @@ test("a suggested dinner placed on a day is planned as already had, and only wha
   assert.deepEqual(grocery.items, [], "what is on hand is not listed");
   assert.deepEqual(grocery.extras.map((e) => [e.name, e.checked]), [["2 limes", false]]);
 
-  const many = Array.from({ length: LIMITS.extrasPerWeek }, () => ({ quantity: null, unit: "", name: "thing", on_hand: false }));
-  const tooMany = await place([{ ...idea, ingredients: many.slice(0, 100), date: "2026-12-10", slot: "dinner" }, { ...idea, ingredients: many.slice(0, 100), date: "2026-12-11", slot: "dinner" }]);
-  assert.equal(tooMany.status, 400);
-  assert.equal((await call("GET", "/weeks/2026-12-07", { token })).body.entries.length, 1, "nothing is saved when the list would overflow");
+  // Two meals placed on a day with room for one: neither is saved, nor anything to buy.
+  for (let n = 0; n < LIMITS.entriesPerDay - 1; n++) {
+    await call("POST", "/plan", { token, body: { date: "2026-12-10", slot: "snack", title: `Snack ${n}` } });
+  }
+  const twoOnAFullDay = await place([{ ...idea, date: "2026-12-10", slot: "lunch" }, { ...idea, date: "2026-12-10", slot: "dinner" }]);
+  assert.equal(twoOnAFullDay.status, 400);
+  assert.equal((await call("GET", "/recipes", { token })).body.recipes.length, 1);
+  assert.equal((await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras.length, 1);
+  assert.equal((await call("GET", "/weeks/2026-12-07", { token })).body.entries.length, LIMITS.entriesPerDay);
+
+  // The week's list of added items is a limit on the total, counting what is there.
+  const buy = (n) => Array.from({ length: n }, () => ({ quantity: null, unit: "", name: "thing", on_hand: false }));
+  const room = LIMITS.extrasPerWeek - 1;
+  const over = await place([{ ...idea, ingredients: buy(100), date: "2026-12-11", slot: "dinner" }, { ...idea, ingredients: buy(room - 99), date: "2026-12-12", slot: "dinner" }]);
+  assert.equal(over.status, 400);
+  const exact = await place([{ ...idea, ingredients: buy(100), date: "2026-12-11", slot: "dinner" }, { ...idea, ingredients: buy(room - 100), date: "2026-12-12", slot: "dinner" }]);
+  assert.equal(exact.status, 201);
+  assert.equal((await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras.length, LIMITS.extrasPerWeek);
 });
 
 test("deleting an account needs the password and takes the household's data with it", async () => {
@@ -489,4 +504,22 @@ test("behind a proxy, attempts are counted by the visitor the proxy names", asyn
   } finally {
     proxied.close();
   }
+});
+
+test("a suggested meal is fitted to what a recipe may hold", () => {
+  const row = (over) => ({ quantity: 1, unit: "cup", name: "rice", section: "pantry", on_hand: true, ...over });
+  const idea = (over) => ({ title: "Rice", servings: 4, ingredients: [row()], steps: ["Cook."], ...over });
+  const out = tidy(
+    [
+      idea({ title: "x".repeat(300), servings: 0, ingredients: [row({ quantity: 0 }), row({ unit: "u".repeat(40) }), row({ name: "  " })], steps: ["", "Cook."] }),
+      idea({ title: " " }),
+      idea(),
+      idea({ title: "Third" }),
+    ],
+    2,
+  );
+  assert.deepEqual(out.map((i) => i.title.length), [120, 4]);
+  assert.equal(out[0].servings, 4);
+  assert.deepEqual(out[0].ingredients.map((r) => [r.quantity, r.unit.length, r.name]), [[null, 3, "rice"], [1, 20, "rice"]]);
+  assert.deepEqual(out[0].steps, ["Cook."]);
 });

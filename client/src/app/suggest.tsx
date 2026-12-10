@@ -90,7 +90,11 @@ export default function SuggestScreen() {
         {ideas.length > 0 && (
           <Button title={`Add ${placed.length} to the plan`} busy={busy} disabled={placed.length === 0} onPress={accept} />
         )}
-        <Button title="Start over" kind="quiet" onPress={() => setIdeas(null)} />
+        <Button title="Start over" kind="quiet" onPress={() => {
+            setIdeas(null);
+            setProblem(null);
+          }}
+        />
       </Screen>
     );
   }
