@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -522,4 +522,33 @@ test("a suggested meal is fitted to what a recipe may hold", () => {
   assert.equal(out[0].servings, 4);
   assert.deepEqual(out[0].ingredients.map((r) => [r.quantity, r.unit.length, r.name]), [[null, 3, "rice"], [1, 20, "rice"]]);
   assert.deepEqual(out[0].steps, ["Cook."]);
+});
+
+test("the website serves its files, the app's page for a screen, and 404 for a file that is not there", async () => {
+  const webDir = mkdtempSync(join(tmpdir(), "plates-web-"));
+  writeFileSync(join(webDir, "index.html"), "<title>PlannedPlates</title>");
+  writeFileSync(join(webDir, "manifest.json"), JSON.stringify({ name: "PlannedPlates" }));
+  const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", webDir });
+  const site = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const get = (path) => fetch(`http://127.0.0.1:${site.address().port}${path}`);
+  try {
+    const manifest = await get("/manifest.json");
+    assert.equal(manifest.status, 200);
+    assert.match(manifest.headers.get("content-type"), /^application\/json/);
+    assert.equal((await manifest.json()).name, "PlannedPlates");
+
+    for (const screen of ["/", "/recipe/12", "/verify?token=a.b"]) {
+      const page = await get(screen);
+      assert.equal(page.status, 200, screen);
+      assert.match(await page.text(), /<title>PlannedPlates/);
+    }
+    for (const missing of ["/apple-touch-icon.png", "/sw.js", "/_expo/static/js/web/old-1234.js"]) {
+      assert.equal((await get(missing)).status, 404, missing);
+    }
+  } finally {
+    await new Promise((resolve) => site.close(resolve));
+    rmSync(webDir, { recursive: true, force: true });
+  }
 });
