@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "PlannedPlates: plan a week of meals, keep recipes, and get the grocery list.",
-  "license": "UNLICENSED",
+  "license": "AGPL-3.0-only",
   "engines": {
     "node": ">=22.13"
   },

@@ -43,3 +43,7 @@ EXPO_PUBLIC_API_URL=http://localhost:3000 npx expo start --web
 npm test                              # API tests
 cd client && npx tsc --noEmit && npx expo lint
 ```
+
+## License
+
+[GNU Affero General Public License v3.0](LICENSE). If you run a changed version as a service, you must make your changes available to its users.
