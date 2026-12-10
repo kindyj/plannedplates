@@ -88,10 +88,13 @@ CREATE TABLE IF NOT EXISTS ai_calls (
 CREATE INDEX IF NOT EXISTS ai_calls_household_day ON ai_calls(household_id, utc_day);
 `;
 
-export function openDb(path) {
+// WAL needs shared memory, which a network disk cannot give (Azure App
+// Service's /home is one), so a host can pick another mode with SQLITE_JOURNAL.
+export function openDb(path, journalMode = "WAL") {
+  if (!/^(WAL|DELETE|TRUNCATE)$/.test(journalMode)) throw new Error(`Unknown journal mode: ${journalMode}`);
   const db = new DatabaseSync(path);
   db.exec("PRAGMA foreign_keys = ON");
-  if (path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
+  if (path !== ":memory:") db.exec(`PRAGMA journal_mode = ${journalMode}`);
   db.exec(SCHEMA);
   return db;
 }

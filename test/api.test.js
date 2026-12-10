@@ -320,3 +320,25 @@ test("sign-in is refused after too many wrong passwords for one email", async ()
   for (let i = 0; i < 10; i++) assert.equal((await attempt("wrong password")).status, 401);
   assert.equal((await attempt(PASSWORD)).status, 429);
 });
+
+test("behind a proxy, attempts are counted by the visitor the proxy names", async () => {
+  const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", visitorHeader: "cf-connecting-ip" });
+  const proxied = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const attempt = async (visitor) => {
+    const response = await fetch(`http://127.0.0.1:${proxied.address().port}/api/auth/signin`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": visitor },
+      body: "{}",
+    });
+    return response.status;
+  };
+  try {
+    for (let i = 0; i < 40; i++) assert.equal(await attempt("203.0.113.7"), 400);
+    assert.equal(await attempt("203.0.113.7"), 429);
+    assert.equal(await attempt("203.0.113.8"), 400, "another visitor is not shut out");
+  } finally {
+    proxied.close();
+  }
+});
