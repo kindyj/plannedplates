@@ -11,7 +11,22 @@ export type Slot = (typeof SLOTS)[number];
 export const SECTIONS = ['produce', 'meat', 'dairy', 'bakery', 'pantry', 'frozen', 'other'] as const;
 
 // week_starts_on is numbered as JavaScript numbers weekdays: 0 is Sunday.
-export type User = { id: number; email: string; email_verified: boolean; week_starts_on: number; order_minimum: number };
+// shared: someone else plans and shops from the same household.
+export type User = { id: number; email: string; email_verified: boolean; week_starts_on: number; order_minimum: number; shared: boolean };
+export type Household = {
+  // first: the person who has been in the household longest, who may remove others.
+  members: { id: number; email: string; first: boolean; me: boolean }[];
+  invitations: { id: number; email: string; expires_at: number }[];
+  can_remove: boolean;
+};
+export type Invitation = {
+  from: string;
+  email: string;
+  for_me: boolean;
+  already: boolean;
+  // What the person has now, which is not brought along.
+  leaving: { recipes: number; meals: number; others: number };
+};
 export type Ingredient = { quantity: number | null; unit: string; name: string; section?: string };
 export type RecipeSummary = { id: number; title: string; servings: number | null; favorite: boolean };
 export type Recipe = RecipeSummary & { steps: string; notes: string; ingredients: Ingredient[] };

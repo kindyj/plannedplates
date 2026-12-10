@@ -25,6 +25,10 @@ export const LIMITS = {
   // An order is built to this much above the delivery minimum, so that an
   // estimate that runs low does not leave it short.
   orderMargin: 5,
+  // People in one household, counting invitations not yet answered.
+  members: 6,
+  // Invitations one person may send in 24 hours.
+  invitationsPerDay: 5,
   // The most meals one suggestion call returns, and one accept saves.
   ideasPerCall: 7,
   // How many of a household's newest typed meals are searched for names to offer again.
@@ -144,6 +148,8 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     email: user.email,
     email_verified: user.email_verified_at != null,
     ...db.prepare("SELECT week_starts_on, order_minimum FROM households WHERE id = ?").get(user.household_id),
+    // Whether someone else plans and shops from the same household.
+    shared: db.prepare("SELECT count(*) AS n FROM users WHERE household_id = ?").get(user.household_id).n > 1,
   });
 
   function startSession(userId) {
@@ -696,6 +702,149 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       const gone = db.prepare("DELETE FROM grocery_extras WHERE id = ? AND household_id = ?").run(id, req.household);
       // Its mark as ordered goes with it, so a later item given the same id does not inherit it.
       if (gone.changes > 0) db.prepare("DELETE FROM grocery_ordered WHERE household_id = ? AND key = ?").run(req.household, `extra:${id}`);
+    });
+    res.json({ ok: true });
+  });
+
+  // ---- sharing a household ----
+
+  const INVITE_DAYS = 7;
+  const DAY_MS = 86_400_000;
+  const utcDayNow = () => new Date(now()).toISOString().slice(0, 10);
+
+  // The first is the one who has been in the household longest.
+  const membersOf = (household) => db.prepare("SELECT id, email FROM users WHERE household_id = ? ORDER BY joined_at, id").all(household);
+
+  const openInvitations = (household) =>
+    db.prepare("SELECT id, email, expires_at FROM invitations WHERE household_id = ? AND closed = 0 AND expires_at > ? ORDER BY id").all(household, now());
+
+  function invitationFor(token) {
+    const row = db
+      .prepare("SELECT * FROM invitations WHERE token_hash = ? AND closed = 0 AND expires_at > ?")
+      .get(hashToken(String(token)), now());
+    if (!row) throw new HttpError(400, "That invitation has expired or was withdrawn.");
+    return row;
+  }
+
+  // Must run inside a transaction. Puts the person in a household of their
+  // own, with the settings of the one they leave. Today's Claude calls are
+  // counted against the new household too, so leaving does not start the day's
+  // allowance again.
+  function moveOut(user) {
+    const old = user.household_id;
+    const fresh = db
+      .prepare("INSERT INTO households (week_starts_on, order_minimum) SELECT week_starts_on, order_minimum FROM households WHERE id = ? RETURNING id")
+      .get(old).id;
+    db.prepare("INSERT INTO ai_calls (household_id, utc_day, purpose) SELECT ?, utc_day, purpose FROM ai_calls WHERE household_id = ? AND utc_day = ?").run(fresh, old, utcDayNow());
+    db.prepare("UPDATE invitations SET closed = 1 WHERE invited_by = ?").run(user.id);
+    db.prepare("UPDATE users SET household_id = ?, joined_at = 0 WHERE id = ?").run(fresh, user.id);
+  }
+
+  api.get("/household", (req, res) => {
+    const members = membersOf(req.household);
+    res.json({
+      members: members.map((member, i) => ({ id: member.id, email: member.email, first: i === 0, me: member.id === req.user.id })),
+      invitations: openInvitations(req.household),
+      can_remove: members[0].id === req.user.id,
+    });
+  });
+
+  api.post("/household/invitations", async (req, res) => {
+    const body = parse(z.object({ email }), req.body);
+    if (!req.user.email_verified_at) throw new HttpError(403, "Confirm your email address before inviting someone.");
+    if (!mailByAddress.take(body.email)) throw new HttpError(429, "Too many emails to that address. Try again in 15 minutes.");
+    const token = newToken();
+    transaction(db, () => {
+      const members = membersOf(req.household);
+      if (members.some((member) => member.email === body.email)) throw new HttpError(400, "That person already shares this household.");
+      // Asking again replaces the earlier invitation to the same address.
+      db.prepare("UPDATE invitations SET closed = 1 WHERE household_id = ? AND email = ?").run(req.household, body.email);
+      if (members.length + openInvitations(req.household).length >= LIMITS.members) {
+        throw new HttpError(400, `A household is shared by at most ${LIMITS.members} people.`);
+      }
+      db.prepare("DELETE FROM invitations WHERE invited_by = ? AND created_at <= ? AND (closed = 1 OR expires_at <= ?)").run(req.user.id, now() - DAY_MS, now());
+      const recent = db.prepare("SELECT count(*) AS n FROM invitations WHERE invited_by = ? AND created_at > ?").get(req.user.id, now() - DAY_MS).n;
+      if (recent >= LIMITS.invitationsPerDay) throw new HttpError(429, `You can send ${LIMITS.invitationsPerDay} invitations a day. Try again tomorrow.`);
+      db.prepare("INSERT INTO invitations (token_hash, household_id, invited_by, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)").run(
+        hashToken(token),
+        req.household,
+        req.user.id,
+        body.email,
+        now(),
+        now() + INVITE_DAYS * DAY_MS,
+      );
+    });
+    try {
+      await mailer.send({
+        to: body.email,
+        subject: "An invitation to share a meal plan on PlannedPlates",
+        text: `${req.user.email} invited you to share their meal plan, recipes and grocery list on PlannedPlates:\n\n${publicUrl}/invite?token=${token}\n\nThe link works for ${INVITE_DAYS} days. If you do not know this person, ignore this email.`,
+      });
+    } catch (err) {
+      console.error("email not sent:", err.message);
+      db.prepare("UPDATE invitations SET closed = 1 WHERE token_hash = ?").run(hashToken(token));
+      throw new HttpError(502, "The invitation could not be sent. Try again.");
+    }
+    res.status(201).json({ invitations: openInvitations(req.household) });
+  });
+
+  api.delete("/household/invitations/:id", (req, res) => {
+    db.prepare("UPDATE invitations SET closed = 1 WHERE id = ? AND household_id = ?").run(Number(req.params.id), req.household);
+    res.json({ ok: true });
+  });
+
+  // What the person holding an invitation is shown before they answer it.
+  api.get("/invitations/:token", (req, res) => {
+    const invitation = invitationFor(req.params.token);
+    const count = (table) => db.prepare(`SELECT count(*) AS n FROM ${table} WHERE household_id = ?`).get(req.household).n;
+    res.json({
+      from: db.prepare("SELECT email FROM users WHERE id = ?").get(invitation.invited_by).email,
+      email: invitation.email,
+      // An invitation is for the address it was sent to.
+      for_me: invitation.email === req.user.email,
+      already: invitation.household_id === req.household,
+      // What stays behind on joining.
+      leaving: { recipes: count("recipes"), meals: count("plan_entries"), others: membersOf(req.household).length - 1 },
+    });
+  });
+
+  api.post("/invitations/:token/accept", (req, res) => {
+    transaction(db, () => {
+      const invitation = invitationFor(req.params.token);
+      if (invitation.email !== req.user.email) {
+        throw new HttpError(403, `That invitation was sent to ${invitation.email}. Sign in with that address to accept it.`);
+      }
+      db.prepare("UPDATE invitations SET closed = 1 WHERE id = ?").run(invitation.id);
+      if (invitation.household_id === req.household) return;
+      if (membersOf(invitation.household_id).length >= LIMITS.members) throw new HttpError(400, `A household is shared by at most ${LIMITS.members} people.`);
+      db.prepare("UPDATE invitations SET closed = 1 WHERE invited_by = ?").run(req.user.id);
+      // The link reached them at this address, which confirms it.
+      db.prepare("UPDATE users SET household_id = ?, joined_at = ?, email_verified_at = COALESCE(email_verified_at, datetime('now')) WHERE id = ?").run(
+        invitation.household_id,
+        now(),
+        req.user.id,
+      );
+      // What they had before goes with its last member.
+      db.prepare("DELETE FROM households WHERE id = ? AND NOT EXISTS (SELECT 1 FROM users WHERE household_id = ?)").run(req.household, req.household);
+    });
+    res.json({ user: publicUser(db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id)) });
+  });
+
+  api.post("/household/leave", (req, res) => {
+    transaction(db, () => {
+      if (membersOf(req.household).length < 2) throw new HttpError(400, "There is nobody else in this household to leave.");
+      moveOut(req.user);
+    });
+    res.json({ user: publicUser(db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id)) });
+  });
+
+  api.delete("/household/members/:id", (req, res) => {
+    transaction(db, () => {
+      const members = membersOf(req.household);
+      if (members[0].id !== req.user.id) throw new HttpError(403, "Only the person who started this household can remove someone.");
+      const member = db.prepare("SELECT * FROM users WHERE id = ? AND household_id = ?").get(Number(req.params.id), req.household);
+      if (!member || member.id === req.user.id) throw new HttpError(404, "That person does not share this household.");
+      moveOut(member);
     });
     res.json({ ok: true });
   });

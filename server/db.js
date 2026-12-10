@@ -21,6 +21,18 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS invitations (
+  id INTEGER PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  invited_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  -- 1 once it is accepted or withdrawn. The row is kept for a day so that
+  -- invitations sent can be counted.
+  closed INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS email_tokens (
   token_hash TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -130,6 +142,10 @@ export function openDb(path, journalMode = "WAL") {
 // existing table as it is, so each of these is added to it here, once. A new
 // column goes in this list, not in SCHEMA.
 const ADDED_COLUMNS = [
+  // When the person joined the household they are in, in milliseconds; 0 for
+  // the household they began with. The earliest member is the one who may
+  // remove others.
+  ["users", "joined_at", "INTEGER NOT NULL DEFAULT 0"],
   // The order total from which the household's store delivers free.
   ["households", "order_minimum", "REAL NOT NULL DEFAULT 35 CHECK (order_minimum BETWEEN 1 AND 1000)"],
   // What a counted Claude call was for; each use has its own daily cap.
