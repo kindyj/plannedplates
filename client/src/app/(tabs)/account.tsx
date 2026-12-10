@@ -74,7 +74,7 @@ export default function AccountScreen() {
         <Body>{user.email}</Body>
         {!user.email_verified && (
           <>
-            <Body muted>This address is not confirmed yet. Confirm it to use meal suggestions.</Body>
+            <Body muted>This address is not confirmed yet. Confirm it to use meal suggestions and price estimates.</Body>
             <Button title="Send the email again" kind="quiet" onPress={resend} />
           </>
         )}

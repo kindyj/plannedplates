@@ -70,15 +70,7 @@ export default function GroceriesScreen() {
       </View>
       <View style={ui.wrap}>
         <Chip title="List" selected={view === 'list'} onPress={() => setView('list')} />
-        <Chip
-          title="Orders"
-          selected={view === 'orders'}
-          onPress={() => {
-            setView('orders');
-            // What was ticked or added on the list decides the orders, and the other way round.
-            reload();
-          }}
-        />
+        <Chip title="Orders" selected={view === 'orders'} onPress={() => setView('orders')} />
       </View>
       {view === 'orders' && <OrdersView week={week} />}
       {view === 'list' && <Notice text={problem ?? error} danger />}

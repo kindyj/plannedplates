@@ -32,10 +32,11 @@ export type PastTitle = { title: string; role: Role };
 export type GroceryItem = Ingredient & { key: string; section: string; checked: boolean; recipes: string[] };
 export type GroceryExtra = { id: number; name: string; checked: boolean };
 // A line of the week's list as it is ordered. price_set means the person gave the price.
-export type OrderItem = { key: string; name: string; label: string; day: string | null; price: number | null; price_set: boolean; kind: 'food' | 'household' };
+// keys are the list lines it stands for, which is what marking it as ordered sends.
+export type OrderItem = { key: string; keys: string[]; name: string; label: string; day: string | null; price: number | null; price_set: boolean; kind: 'food' | 'household' };
 export type Orders = {
   minimum: number;
-  // How many lines have no price or kind yet.
+  // How many different things have no price or kind yet.
   unknown: number;
   orders: { days: string[]; items: OrderItem[]; total: number; short: boolean }[];
   ordered: OrderItem[];

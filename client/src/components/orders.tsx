@@ -32,7 +32,7 @@ export function OrdersView({ week }: { week: string }) {
   }
 
   const place = (items: OrderItem[], placed: boolean) =>
-    run(() => api('PUT', `/weeks/${week}/orders/placed`, { keys: items.map((item) => item.key), placed }));
+    run(() => api('PUT', `/weeks/${week}/orders/placed`, { keys: items.flatMap((item) => item.keys), placed }));
 
   if (data === null) return error ? <Notice text={error} danger /> : <Loading />;
 
@@ -74,7 +74,8 @@ export function OrdersView({ week }: { week: string }) {
           {order.short && <Notice text={`Under the ${dollars(data.minimum)} needed for free delivery.`} />}
           {order.items.map((item) => (
             <ItemRow
-              key={item.key}
+              // A new price or kind from the server starts the editor afresh.
+              key={`${item.key} ${item.price} ${item.kind}`}
               item={item}
               open={editing === item.key}
               onOpen={() => setEditing(editing === item.key ? null : item.key)}
@@ -111,7 +112,8 @@ function ItemRow({ item, open, onOpen, onSave }: { item: OrderItem; open: boolea
   const [price, setPrice] = useState(item.price == null ? '' : item.price.toFixed(2));
   const [kind, setKind] = useState(item.kind);
   const amount = Number(price);
-  const valid = price.trim() === '' || (Number.isFinite(amount) && amount > 0 && amount <= 1000);
+  const changedPrice = price.trim() !== '' && amount !== item.price;
+  const valid = (price.trim() === '' || (Number.isFinite(amount) && amount > 0 && amount <= 1000)) && (changedPrice || kind !== item.kind);
 
   return (
     <View>
@@ -131,7 +133,7 @@ function ItemRow({ item, open, onOpen, onSave }: { item: OrderItem; open: boolea
             <Chip title="Food" selected={kind === 'food'} onPress={() => setKind('food')} />
             <Chip title="Household" selected={kind === 'household'} onPress={() => setKind('household')} />
           </View>
-          <Button title="Save" kind="quiet" disabled={!valid} onPress={() => onSave({ ...(price.trim() !== '' && { price: amount }), kind })} />
+          <Button title="Save" kind="quiet" disabled={!valid} onPress={() => onSave({ ...(changedPrice && { price: amount }), ...(kind !== item.kind && { kind }) })} />
         </View>
       )}
     </View>
