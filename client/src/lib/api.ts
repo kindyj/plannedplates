@@ -30,12 +30,12 @@ export type Entry = {
 export type PastTitle = { title: string; role: Role };
 export type GroceryItem = Ingredient & { key: string; section: string; checked: boolean; recipes: string[] };
 export type GroceryExtra = { id: number; name: string; checked: boolean };
-export type SuggestedMeal = {
-  date: string;
-  slot: Slot;
+// A meal that can be made from what is on hand. It has no day or meal of the
+// day until the person places it.
+export type Idea = {
   title: string;
   servings: number;
-  ingredients: Ingredient[];
+  ingredients: (Ingredient & { on_hand: boolean })[];
   steps: string[];
 };
 

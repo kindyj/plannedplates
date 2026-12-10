@@ -1,58 +1,44 @@
-import { useCallback, useState } from 'react';
+import { useState } from 'react';
 import { View } from 'react-native';
 
-import { Body, Button, Card, Check, Chip, Field, Label, Notice, Screen, styles as ui } from '@/components/ui';
-import { useLoad } from '@/hooks/use-load';
-import { api, formatIngredient, SLOTS, type Entry, type Slot, type SuggestedMeal } from '@/lib/api';
+import { Body, Button, Card, Chip, Field, Label, Notice, Screen, styles as ui } from '@/components/ui';
+import { api, formatIngredient, SLOTS, type Idea, type Slot } from '@/lib/api';
 import { dayName, weekDates, weekLabel } from '@/lib/dates';
 import { leave } from '@/lib/nav';
 import { useSession } from '@/lib/session';
 
-const MOST_AT_ONCE = 14;
+// Where the person put an idea. An idea with no day is left out.
+type Place = { date: string | null; slot: Slot };
 
 export default function SuggestScreen() {
   const { week, user } = useSession();
-  const [slots, setSlots] = useState<Slot[]>(['dinner']);
-  const [preferences, setPreferences] = useState('');
-  const [meals, setMeals] = useState<SuggestedMeal[] | null>(null);
-  const [chosen, setChosen] = useState<Set<number>>(new Set());
+  const [onHand, setOnHand] = useState('');
+  const [ideas, setIdeas] = useState<Idea[] | null>(null);
+  const [places, setPlaces] = useState<Place[]>([]);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const { data } = useLoad(useCallback(() => api<{ entries: Entry[] }>('GET', `/weeks/${week}`), [week]));
-
-  // Only the slots with nothing planned are filled.
-  const open = weekDates(week).flatMap((date) =>
-    slots
-      .filter((slot) => !data?.entries.some((e) => e.date === date && e.slot === slot))
-      .map((slot) => ({ date, slot })),
-  );
-
-  function toggleSlot(slot: Slot) {
-    setSlots(slots.includes(slot) ? slots.filter((s) => s !== slot) : [...slots, slot]);
-  }
 
   async function suggest() {
     setBusy(true);
     setProblem(null);
     try {
-      const result = await api<{ meals: SuggestedMeal[] }>('POST', `/weeks/${week}/suggest`, {
-        slots: open.slice(0, MOST_AT_ONCE),
-        preferences,
-      });
-      setMeals(result.meals);
-      setChosen(new Set(result.meals.map((_, i) => i)));
+      const result = await api<{ ideas: Idea[] }>('POST', `/weeks/${week}/suggest`, { on_hand: onHand });
+      setIdeas(result.ideas);
+      setPlaces(result.ideas.map(() => ({ date: null, slot: 'dinner' })));
     } catch (err) {
       setProblem((err as Error).message);
     }
     setBusy(false);
   }
 
+  const place = (index: number, change: Partial<Place>) => setPlaces(places.map((p, i) => (i === index ? { ...p, ...change } : p)));
+  const placed = (ideas ?? []).flatMap((idea, i) => (places[i]?.date ? [{ ...idea, date: places[i].date, slot: places[i].slot }] : []));
+
   async function accept() {
-    if (!meals) return;
     setBusy(true);
     setProblem(null);
     try {
-      await api('POST', '/plan/accept', { meals: meals.filter((_, i) => chosen.has(i)) });
+      await api('POST', '/plan/accept', { week, meals: placed });
       leave('/');
     } catch (err) {
       setProblem((err as Error).message);
@@ -60,59 +46,71 @@ export default function SuggestScreen() {
     }
   }
 
-  function toggleMeal(index: number) {
-    const next = new Set(chosen);
-    if (!next.delete(index)) next.add(index);
-    setChosen(next);
-  }
-
-  if (meals) {
+  if (ideas) {
     return (
       <Screen>
-        <Body muted>Untick anything you do not want. The rest are saved as recipes and added to {weekLabel(week).toLowerCase()}.</Body>
-        {meals.map((meal, i) => (
-          <Card key={`${meal.date} ${meal.slot}`}>
-            <Label>
-              {dayName(meal.date)} · {meal.slot}
-            </Label>
-            <Check label={meal.title} detail={`Serves ${meal.servings}`} checked={chosen.has(i)} onPress={() => toggleMeal(i)} />
-            <Body muted>{meal.ingredients.map(formatIngredient).join(', ')}</Body>
-          </Card>
-        ))}
+        {ideas.length === 0 ? (
+          <Notice text="Nothing there makes a meal yet. Add a few more things you have and ask again." />
+        ) : (
+          <Body muted>
+            Pick a day for the ones you want in {weekLabel(week).toLowerCase()}. They are saved as recipes, and only what you still need goes
+            on the grocery list.
+          </Body>
+        )}
+        {ideas.map((idea, i) => {
+          const have = idea.ingredients.filter((row) => row.on_hand);
+          const need = idea.ingredients.filter((row) => !row.on_hand);
+          return (
+            <Card key={`${i} ${idea.title}`}>
+              <Body>{idea.title}</Body>
+              <Body muted>Uses: {have.map((row) => row.name).join(', ') || 'nothing you listed'}</Body>
+              <Body muted>{need.length > 0 ? `To buy: ${need.map(formatIngredient).join(', ')}` : 'Nothing to buy'}</Body>
+              <Label>Day</Label>
+              <View style={ui.wrap}>
+                {weekDates(week).map((date) => (
+                  <Chip
+                    key={date}
+                    title={dayName(date).slice(0, 3)}
+                    selected={places[i]?.date === date}
+                    onPress={() => place(i, { date: places[i]?.date === date ? null : date })}
+                  />
+                ))}
+              </View>
+              {places[i]?.date != null && (
+                <View style={ui.wrap}>
+                  {SLOTS.map((slot) => (
+                    <Chip key={slot} title={slot} selected={places[i].slot === slot} onPress={() => place(i, { slot })} />
+                  ))}
+                </View>
+              )}
+            </Card>
+          );
+        })}
         <Notice text={problem} danger />
-        <Button title={`Add ${chosen.size} to the plan`} busy={busy} disabled={chosen.size === 0} onPress={accept} />
-        <Button title="Start over" kind="quiet" onPress={() => setMeals(null)} />
+        {ideas.length > 0 && (
+          <Button title={`Add ${placed.length} to the plan`} busy={busy} disabled={placed.length === 0} onPress={accept} />
+        )}
+        <Button title="Start over" kind="quiet" onPress={() => setIdeas(null)} />
       </Screen>
     );
   }
 
   return (
     <Screen>
-      <Body muted>Fill the empty meals in {weekLabel(week).toLowerCase()}. Meals already planned stay as they are.</Body>
-      <View style={ui.wrap}>
-        {SLOTS.map((slot) => (
-          <Chip key={slot} title={slot} selected={slots.includes(slot)} onPress={() => toggleSlot(slot)} />
-        ))}
-      </View>
+      <Body muted>List the food you already have. You get back only the meals it can make, with what each would still need.</Body>
       <Field
-        label="Anything to keep in mind?"
-        placeholder="Vegetarian on weekdays, no mushrooms, quick dinners, two kids…"
-        value={preferences}
-        onChangeText={setPreferences}
-        maxLength={1000}
+        label="What do you have?"
+        placeholder={'Frozen pizza\nChicken thighs, rice\nHalf a bag of spinach'}
+        value={onHand}
+        onChangeText={setOnHand}
+        maxLength={2000}
         multiline
+        autoFocus
       />
       {!user?.email_verified && <Notice text="Confirm your email address first (see the Account tab)." />}
-      {open.length > MOST_AT_ONCE && <Notice text={`The first ${MOST_AT_ONCE} empty meals are filled. Ask again for the rest.`} />}
-      {data && open.length === 0 && <Notice text="Every meal you picked is already planned this week." />}
       <Notice text={problem} danger />
-      <Button
-        title={`Suggest ${Math.min(open.length, MOST_AT_ONCE)} meals`}
-        busy={busy}
-        disabled={open.length === 0 || !user?.email_verified}
-        onPress={suggest}
-      />
-      {busy && <Body muted>Planning your meals. This can take a little while.</Body>}
+      <Button title="What can I make?" busy={busy} disabled={!onHand.trim() || !user?.email_verified} onPress={suggest} />
+      {busy && <Body muted>Working out what you can make. This can take a little while.</Body>}
     </Screen>
   );
 }
