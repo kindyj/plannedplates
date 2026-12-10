@@ -15,6 +15,7 @@ export const LIMITS = {
   ingredientsPerRecipe: 100,
   entriesPerDay: 12,
   extrasPerWeek: 200,
+  ticksPerWeek: 500,
   aiCallsPerDay: 5,
   // The most meals one suggestion call returns, and one accept saves.
   ideasPerCall: 7,
@@ -74,6 +75,13 @@ const SideBody = z.object({
   title: text(120).default(""),
 });
 
+// A week's ticks and added items are stored against the first date of the
+// week they were made in. The day a week starts on can change, so a week owns
+// the rows dated within three days of its own first date: every date is
+// within three days of exactly one week's start, whichever day weeks start on.
+// Takes the week's first date twice.
+const NEAR_WEEK = "week_start BETWEEN date(?, '-3 days') AND date(?, '+3 days')";
+
 const ENTRY_COLUMNS = "id, date, slot, recipe_id, title, note, role, have";
 
 // The names typed for meals before, newest first, read from the newest typed
@@ -120,7 +128,12 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     throw new HttpError(400, `${issue.path.join(".") || "request"} ${issue.message}`);
   };
 
-  const publicUser = (user) => ({ id: user.id, email: user.email, email_verified: user.email_verified_at != null });
+  const publicUser = (user) => ({
+    id: user.id,
+    email: user.email,
+    email_verified: user.email_verified_at != null,
+    week_starts_on: db.prepare("SELECT week_starts_on FROM households WHERE id = ?").get(user.household_id).week_starts_on,
+  });
 
   function startSession(userId) {
     const token = newToken();
@@ -276,6 +289,14 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     if (!mailByAddress.take(req.user.email)) throw new HttpError(429, "Too many emails. Try again in 15 minutes.");
     await sendVerification(req.user);
     res.json({ ok: true });
+  });
+
+  // Changes the day the household's week starts on. Nothing stored moves: a
+  // week's ticks and added items are found by date (see NEAR_WEEK).
+  api.put("/household", (req, res) => {
+    const { week_starts_on: day } = parse(z.object({ week_starts_on: z.number().int().min(0).max(6) }), req.body);
+    db.prepare("UPDATE households SET week_starts_on = ? WHERE id = ?").run(day, req.household);
+    res.json({ user: publicUser(req.user) });
   });
 
   api.delete("/account", async (req, res) => {
@@ -534,8 +555,8 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
 
     const entries = transaction(db, () => {
       const extras = db
-        .prepare("SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND week_start = ?")
-        .get(req.household, week).n;
+        .prepare(`SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`)
+        .get(req.household, week, week).n;
       if (extras + toBuy.length > LIMITS.extrasPerWeek) {
         throw new HttpError(400, `A week's list holds at most ${LIMITS.extrasPerWeek} added items.`);
       }
@@ -583,13 +604,13 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
       }));
     const checked = new Set(
       db
-        .prepare("SELECT key FROM grocery_checks WHERE household_id = ? AND week_start = ?")
-        .all(req.household, start)
+        .prepare(`SELECT DISTINCT key FROM grocery_checks WHERE household_id = ? AND ${NEAR_WEEK}`)
+        .all(req.household, start, start)
         .map((row) => row.key),
     );
     const extras = db
-      .prepare("SELECT id, name, checked FROM grocery_extras WHERE household_id = ? AND week_start = ? ORDER BY id")
-      .all(req.household, start);
+      .prepare(`SELECT id, name, checked FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK} ORDER BY id`)
+      .all(req.household, start, start);
     res.json({
       start,
       items: buildGroceryList([...rows, ...typed]).map((item) => ({ ...item, checked: checked.has(item.key) })),
@@ -601,17 +622,15 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     const start = weekStart(req);
     const body = parse(z.object({ key: z.string().min(1).max(200), checked: z.boolean() }), req.body);
     if (body.checked) {
-      db.prepare("INSERT OR IGNORE INTO grocery_checks (household_id, week_start, key) VALUES (?, ?, ?)").run(
-        req.household,
-        start,
-        body.key,
-      );
+      transaction(db, () => {
+        const ticks = db
+          .prepare(`SELECT count(*) AS n FROM grocery_checks WHERE household_id = ? AND ${NEAR_WEEK}`)
+          .get(req.household, start, start).n;
+        if (ticks >= LIMITS.ticksPerWeek) throw new HttpError(400, `A week's list holds at most ${LIMITS.ticksPerWeek} ticked items.`);
+        db.prepare("INSERT OR IGNORE INTO grocery_checks (household_id, week_start, key) VALUES (?, ?, ?)").run(req.household, start, body.key);
+      });
     } else {
-      db.prepare("DELETE FROM grocery_checks WHERE household_id = ? AND week_start = ? AND key = ?").run(
-        req.household,
-        start,
-        body.key,
-      );
+      db.prepare(`DELETE FROM grocery_checks WHERE household_id = ? AND ${NEAR_WEEK} AND key = ?`).run(req.household, start, start, body.key);
     }
     res.json({ ok: true });
   });
@@ -620,8 +639,8 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     const start = weekStart(req);
     const body = parse(z.object({ name: text(120).min(1) }), req.body);
     const count = db
-      .prepare("SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND week_start = ?")
-      .get(req.household, start).n;
+      .prepare(`SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`)
+      .get(req.household, start, start).n;
     if (count >= LIMITS.extrasPerWeek) throw new HttpError(400, `A week's list holds at most ${LIMITS.extrasPerWeek} added items.`);
     const extra = db
       .prepare("INSERT INTO grocery_extras (household_id, week_start, name) VALUES (?, ?, ?) RETURNING id, name, checked")

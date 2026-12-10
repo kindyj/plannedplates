@@ -11,7 +11,7 @@ import { useSession } from '@/lib/session';
 type Place = { date: string | null; slot: Slot };
 
 export default function SuggestScreen() {
-  const { week, user } = useSession();
+  const { week, weekStartsOn, user } = useSession();
   const [onHand, setOnHand] = useState('');
   const [ideas, setIdeas] = useState<Idea[] | null>(null);
   const [places, setPlaces] = useState<Place[]>([]);
@@ -53,7 +53,7 @@ export default function SuggestScreen() {
           <Notice text="Nothing there makes a meal yet. Add a few more things you have and ask again." />
         ) : (
           <Body muted>
-            Pick a day for the ones you want in {weekLabel(week).toLowerCase()}. They are saved as recipes, and only what you still need goes
+            Pick a day for the ones you want in {weekLabel(week, weekStartsOn).toLowerCase()}. They are saved as recipes, and only what you still need goes
             on the grocery list.
           </Body>
         )}

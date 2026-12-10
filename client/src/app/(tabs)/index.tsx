@@ -11,7 +11,7 @@ import { useSession } from '@/lib/session';
 
 export default function PlanScreen() {
   const theme = useTheme();
-  const { week, setWeek } = useSession();
+  const { week, setWeek, weekStartsOn } = useSession();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const { data, setData, error, reload } = useLoad(useCallback(() => api<{ entries: Entry[] }>('GET', `/weeks/${week}`), [week]));
@@ -50,7 +50,7 @@ export default function PlanScreen() {
       <View style={ui.between}>
         <WeekArrow label="Previous week" glyph="‹" onPress={() => setWeek(addDays(week, -7))} />
         <View style={styles.center}>
-          <Heading>{weekLabel(week)}</Heading>
+          <Heading>{weekLabel(week, weekStartsOn)}</Heading>
           <Body muted>
             {shortDate(week)} – {shortDate(addDays(week, 6))}
           </Body>

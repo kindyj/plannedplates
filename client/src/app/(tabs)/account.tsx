@@ -1,11 +1,13 @@
 import { useState } from 'react';
+import { View } from 'react-native';
 
-import { Body, Button, Card, confirm, Field, Heading, Label, Notice, Screen } from '@/components/ui';
+import { Body, Button, Card, Chip, confirm, Field, Heading, Label, Notice, Screen, styles as ui } from '@/components/ui';
 import { api } from '@/lib/api';
+import { WEEKDAY_NAMES } from '@/lib/dates';
 import { useSession } from '@/lib/session';
 
 export default function AccountScreen() {
-  const { user, signOut } = useSession();
+  const { user, signOut, weekStartsOn, setWeekStartsOn } = useSession();
   const [notice, setNotice] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -19,6 +21,15 @@ export default function AccountScreen() {
     try {
       await api('POST', '/auth/resend-verification');
       setNotice(`Sent. Open the link in the email to ${user!.email}.`);
+    } catch (err) {
+      setProblem((err as Error).message);
+    }
+  }
+
+  async function startWeekOn(day: number) {
+    setProblem(null);
+    try {
+      await setWeekStartsOn(day);
     } catch (err) {
       setProblem((err as Error).message);
     }
@@ -51,6 +62,15 @@ export default function AccountScreen() {
           </>
         )}
         <Notice text={notice} />
+      </Card>
+      <Card>
+        <Label>Week starts on</Label>
+        <Body muted>The first day of your plan and grocery list, such as the day you shop.</Body>
+        <View style={ui.wrap}>
+          {WEEKDAY_NAMES.map((name, day) => (
+            <Chip key={name} title={name.slice(0, 3)} selected={weekStartsOn === day} onPress={() => startWeekOn(day)} />
+          ))}
+        </View>
       </Card>
       <Button title="Sign out" kind="quiet" onPress={signOut} />
 

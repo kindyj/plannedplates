@@ -110,6 +110,8 @@ export function openDb(path, journalMode = "WAL") {
 // existing table as it is, so each of these is added to it here, once. A new
 // column goes in this list, not in SCHEMA.
 const ADDED_COLUMNS = [
+  // The day a household's week starts on, numbered as JavaScript does: 0 is Sunday.
+  ["households", "week_starts_on", "INTEGER NOT NULL DEFAULT 1 CHECK (week_starts_on BETWEEN 0 AND 6)"],
   // A side is planned beside a main dish in the same slot.
   ["plan_entries", "role", "TEXT NOT NULL DEFAULT 'main' CHECK (role IN ('main', 'side'))"],
   // 1 keeps the meal on the plan and off the grocery list.

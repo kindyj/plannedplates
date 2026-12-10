@@ -83,7 +83,7 @@ async function verify(person) {
 test("a person signs up, signs out and signs back in", async () => {
   const person = await signUp();
   const me = await call("GET", "/me", { token: person.token });
-  assert.deepEqual(me.body.user, { id: me.body.user.id, email: person.email, email_verified: false });
+  assert.deepEqual(me.body.user, { id: me.body.user.id, email: person.email, email_verified: false, week_starts_on: 1 });
 
   await call("POST", "/auth/signout", { token: person.token });
   assert.equal((await call("GET", "/me", { token: person.token })).status, 401);
@@ -551,4 +551,75 @@ test("the website serves its files, the app's page for a screen, and 404 for a f
     await new Promise((resolve) => site.close(resolve));
     rmSync(webDir, { recursive: true, force: true });
   }
+});
+
+test("a household chooses the day its week starts on, and each week keeps its ticks and added items", async () => {
+  const { token } = await signUp();
+  const startOn = (day) => call("PUT", "/household", { token, body: { week_starts_on: day } });
+  const list = async (start) => (await call("GET", `/weeks/${start}/grocery`, { token })).body;
+  assert.equal((await call("GET", "/me", { token })).body.user.week_starts_on, 1, "Monday unless chosen");
+
+  // The week of Monday 2026-12-07, with one added item and one tick.
+  await call("POST", "/plan", { token, body: { date: "2026-12-10", slot: "dinner", title: "Frozen pizza" } });
+  await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "Case of water" } });
+  const pizza = (await list("2026-12-07")).items[0].key;
+  await call("PUT", "/weeks/2026-12-07/grocery/check", { token, body: { key: pizza, checked: true } });
+
+  for (const bad of [7, -1, 1.5, "3"]) assert.equal((await startOn(bad)).status, 400);
+  const changed = await startOn(3);
+  assert.equal(changed.status, 200);
+  assert.equal(changed.body.user.week_starts_on, 3);
+  assert.equal((await call("GET", "/me", { token })).body.user.week_starts_on, 3);
+
+  // Wednesday 2026-12-09 starts the week that keeps most of the old one's days.
+  const wednesday = await list("2026-12-09");
+  assert.deepEqual(wednesday.extras.map((e) => e.name), ["Case of water"]);
+  assert.deepEqual(wednesday.items.map((i) => [i.name, i.checked]), [["Frozen pizza", true]]);
+  assert.deepEqual((await list("2026-12-02")).extras, []);
+  assert.deepEqual((await list("2026-12-16")).extras, []);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-09", { token })).body.entries.map((e) => e.date), ["2026-12-10"]);
+
+  // A phone that has not heard of the change still writes under Monday; both see it.
+  await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "Eggs" } });
+  assert.deepEqual((await list("2026-12-09")).extras.map((e) => e.name), ["Case of water", "Eggs"]);
+
+  // Unticking from the new week clears a tick made in the old one.
+  await call("PUT", "/weeks/2026-12-09/grocery/check", { token, body: { key: pizza, checked: false } });
+  assert.equal((await list("2026-12-07")).items[0].checked, false);
+
+  // Trying every day in turn, in both directions, leaves each week's list where it was.
+  for (const day of [4, 5, 6, 0, 1, 2, 3, 2, 1, 0, 6, 5, 4, 1]) await startOn(day);
+  assert.deepEqual((await list("2026-12-07")).extras.map((e) => e.name), ["Case of water", "Eggs"]);
+  assert.deepEqual((await list("2026-11-30")).extras, []);
+  assert.deepEqual((await list("2026-12-14")).extras, []);
+
+  // The limit on added items counts the whole week, whichever date they were stored under.
+  await startOn(3);
+  for (let n = 2; n < LIMITS.extrasPerWeek; n++) {
+    const date = n % 2 ? "2026-12-07" : "2026-12-09";
+    assert.equal((await call("POST", `/weeks/${date}/grocery/extras`, { token, body: { name: `Item ${n}` } })).status, 201);
+  }
+  assert.equal((await call("POST", "/weeks/2026-12-09/grocery/extras", { token, body: { name: "One more" } })).status, 400);
+  assert.equal((await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "One more" } })).status, 400);
+  assert.equal((await list("2026-12-09")).extras.length, LIMITS.extrasPerWeek);
+
+  // Copying last week works on a week that starts on Wednesday.
+  await call("POST", "/plan", { token, body: { date: "2026-12-02", slot: "dinner", title: "Tacos" } });
+  const copied = await call("POST", "/weeks/2026-12-16/copy", { token, body: { from: "2026-12-09" } });
+  assert.deepEqual(copied.body.entries.map((e) => [e.date, e.title]), [["2026-12-17", "Frozen pizza"]]);
+
+  // Another household is untouched.
+  const other = await signUp();
+  await call("POST", "/weeks/2026-12-07/grocery/extras", { token: other.token, body: { name: "Soap" } });
+  await startOn(5);
+  assert.equal((await call("GET", "/me", { token: other.token })).body.user.week_starts_on, 1);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/grocery", { token: other.token })).body.extras.map((e) => e.name), ["Soap"]);
+});
+
+test("a week's list holds a limited number of ticks", async () => {
+  const { token } = await signUp();
+  const tick = (key, start = "2026-12-07") => call("PUT", `/weeks/${start}/grocery/check`, { token, body: { key, checked: true } });
+  for (let n = 0; n < LIMITS.ticksPerWeek; n++) await tick(`k${n}`, n % 2 ? "2026-12-07" : "2026-12-09");
+  assert.equal((await tick("one more")).status, 400);
+  assert.equal((await tick("another week", "2026-12-14")).status, 200);
 });

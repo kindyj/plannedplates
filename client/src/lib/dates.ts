@@ -13,20 +13,25 @@ export function addDays(date: string, days: number) {
   return toText(d);
 }
 
-// Weeks run Monday to Sunday.
-export function weekStartOf(date: string) {
+// A week starts on the day the household chose, numbered as getDay() does: 0 is Sunday.
+export function weekStartOf(date: string, startsOn: number) {
   const day = toDate(date).getDay();
-  return addDays(date, -((day + 6) % 7));
+  return addDays(date, -((day - startsOn + 7) % 7));
 }
+
+// The seven day names, Sunday first, in the phone's language. 2023-01-01 was a Sunday.
+export const WEEKDAY_NAMES = Array.from({ length: 7 }, (_, i) => dayName(`2023-01-0${i + 1}`));
 
 export const weekDates = (start: string) => Array.from({ length: 7 }, (_, i) => addDays(start, i));
 
-export const dayName = (date: string) => toDate(date).toLocaleDateString(undefined, { weekday: 'long' });
+export function dayName(date: string) {
+  return toDate(date).toLocaleDateString(undefined, { weekday: 'long' });
+}
 
 export const shortDate = (date: string) => toDate(date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 
-export function weekLabel(start: string) {
-  const thisWeek = weekStartOf(today());
+export function weekLabel(start: string, startsOn: number) {
+  const thisWeek = weekStartOf(today(), startsOn);
   if (start === thisWeek) return 'This week';
   if (start === addDays(thisWeek, 7)) return 'Next week';
   if (start === addDays(thisWeek, -7)) return 'Last week';
