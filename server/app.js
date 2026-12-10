@@ -6,6 +6,7 @@ import { bearerToken, hashPassword, hashToken, newToken, SESSION_DAYS, verifyPas
 import { addDays, daysBetween, isDate, weekDates, weekdayName } from "./dates.js";
 import { transaction } from "./db.js";
 import { buildGroceryList, guessSection, ingredientLabel, parseIngredients, SECTIONS } from "./ingredients.js";
+import { buildOrders, factKey, mergeLines } from "./batches.js";
 import { AiError, SLOTS } from "./suggest.js";
 import { createThrottle } from "./throttle.js";
 
@@ -17,6 +18,13 @@ export const LIMITS = {
   extrasPerWeek: 200,
   ticksPerWeek: 500,
   aiCallsPerDay: 5,
+  // Price estimates: calls a day, items a call, and items remembered per household.
+  priceCallsPerDay: 10,
+  itemsPerPriceCall: 100,
+  itemFacts: 3000,
+  // An order is built to this much above the delivery minimum, so that an
+  // estimate that runs low does not leave it short.
+  orderMargin: 5,
   // The most meals one suggestion call returns, and one accept saves.
   ideasPerCall: 7,
   // How many of a household's newest typed meals are searched for names to offer again.
@@ -82,6 +90,9 @@ const SideBody = z.object({
 // Takes the week's first date twice.
 const NEAR_WEEK = "week_start BETWEEN date(?, '-3 days') AND date(?, '+3 days')";
 
+// The store sections whose food does not keep for a week.
+const FRESH = ["produce", "meat", "dairy", "bakery"];
+
 const ENTRY_COLUMNS = "id, date, slot, recipe_id, title, note, role, have";
 
 // The names typed for meals before, newest first, read from the newest typed
@@ -92,7 +103,7 @@ export const TITLES_SQL = `SELECT title, role FROM (
   ) GROUP BY lower(title), role ORDER BY max(id) DESC LIMIT 200`;
 const entryOut = (row) => row && { ...row, have: row.have === 1 };
 
-export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, visitorHeader, now = Date.now }) {
+export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsOrigin, visitorHeader, now = Date.now }) {
   const app = express();
   app.disable("x-powered-by");
 
@@ -132,7 +143,7 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     id: user.id,
     email: user.email,
     email_verified: user.email_verified_at != null,
-    week_starts_on: db.prepare("SELECT week_starts_on FROM households WHERE id = ?").get(user.household_id).week_starts_on,
+    ...db.prepare("SELECT week_starts_on, order_minimum FROM households WHERE id = ?").get(user.household_id),
   });
 
   function startSession(userId) {
@@ -291,11 +302,17 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     res.json({ ok: true });
   });
 
-  // Changes the day the household's week starts on. Nothing stored moves: a
-  // week's ticks and added items are found by date (see NEAR_WEEK).
+  // Changes the day the household's week starts on, or its delivery minimum.
+  // Nothing stored moves: a week's ticks and added items are found by date
+  // (see NEAR_WEEK).
   api.put("/household", (req, res) => {
-    const { week_starts_on: day } = parse(z.object({ week_starts_on: z.number().int().min(0).max(6) }), req.body);
-    db.prepare("UPDATE households SET week_starts_on = ? WHERE id = ?").run(day, req.household);
+    const body = parse(
+      z.object({ week_starts_on: z.number().int().min(0).max(6).optional(), order_minimum: z.number().min(1).max(1000).optional() }),
+      req.body,
+    );
+    db.prepare(
+      "UPDATE households SET week_starts_on = coalesce(?, week_starts_on), order_minimum = coalesce(?, order_minimum) WHERE id = ?",
+    ).run(body.week_starts_on ?? null, body.order_minimum ?? null, req.household);
     res.json({ user: publicUser(req.user) });
   });
 
@@ -574,18 +591,19 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
 
   // ---- groceries ----
 
-  api.get("/weeks/:start/grocery", (req, res) => {
-    const start = weekStart(req);
+  // What the week's planned meals need, one row per ingredient per meal, in
+  // date order. Meals marked as already had need nothing.
+  function weekRows(household, start) {
     const rows = db
       .prepare(
-        `SELECT i.quantity, i.unit, i.name, i.section, r.title AS recipe_title
+        `SELECT p.date, i.quantity, i.unit, i.name, i.section, r.title AS recipe_title
          FROM plan_entries p
          JOIN recipes r ON r.id = p.recipe_id
          JOIN recipe_ingredients i ON i.recipe_id = r.id
          WHERE p.household_id = ? AND p.date BETWEEN ? AND ? AND p.have = 0
          ORDER BY p.date, p.id, i.position`,
       )
-      .all(req.household, start, addDays(start, 6));
+      .all(household, start, addDays(start, 6));
     // A meal typed without a recipe is bought as it is named: one item,
     // labelled with the day it is for.
     const typed = db
@@ -594,28 +612,42 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
          WHERE household_id = ? AND date BETWEEN ? AND ? AND recipe_id IS NULL AND have = 0
          ORDER BY date, id`,
       )
-      .all(req.household, start, addDays(start, 6))
+      .all(household, start, addDays(start, 6))
       .map((meal) => ({
+        date: meal.date,
         quantity: null,
         unit: "",
         name: meal.title,
         section: guessSection(meal.title),
         recipe_title: `${weekdayName(meal.date)} ${meal.slot}`,
       }));
+    return [...rows, ...typed].sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0));
+  }
+
+  // A week's list: the ingredients of its planned meals added up, and the
+  // items added by hand.
+  function weekList(household, start, rows = weekRows(household, start)) {
     const checked = new Set(
       db
         .prepare(`SELECT DISTINCT key FROM grocery_checks WHERE household_id = ? AND ${NEAR_WEEK}`)
-        .all(req.household, start, start)
+        .all(household, start, start)
         .map((row) => row.key),
     );
     const extras = db
       .prepare(`SELECT id, name, checked FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK} ORDER BY id`)
-      .all(req.household, start, start);
-    res.json({
-      start,
-      items: buildGroceryList([...rows, ...typed]).map((item) => ({ ...item, checked: checked.has(item.key) })),
+      .all(household, start, start);
+    return {
+      items: buildGroceryList(rows).map((item) => ({
+        ...item,
+        checked: checked.has(item.key),
+      })),
       extras: extras.map((e) => ({ ...e, checked: e.checked === 1 })),
-    });
+    };
+  }
+
+  api.get("/weeks/:start/grocery", (req, res) => {
+    const start = weekStart(req);
+    res.json({ start, ...weekList(req.household, start) });
   });
 
   api.put("/weeks/:start/grocery/check", (req, res) => {
@@ -659,11 +691,33 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
   });
 
   api.delete("/grocery/extras/:id", (req, res) => {
-    db.prepare("DELETE FROM grocery_extras WHERE id = ? AND household_id = ?").run(Number(req.params.id), req.household);
+    const id = Number(req.params.id);
+    transaction(db, () => {
+      const gone = db.prepare("DELETE FROM grocery_extras WHERE id = ? AND household_id = ?").run(id, req.household);
+      // Its mark as ordered goes with it, so a later item given the same id does not inherit it.
+      if (gone.changes > 0) db.prepare("DELETE FROM grocery_ordered WHERE household_id = ? AND key = ?").run(req.household, `extra:${id}`);
+    });
     res.json({ ok: true });
   });
 
-  // ---- meal suggestions ----
+  // ---- Claude calls ----
+
+  // A call is counted before it is made, so calls made at the same moment
+  // cannot all slip under the cap. Each purpose has its own cap for the UTC day.
+  function countAiCall(household, purpose, cap, refusal) {
+    const utcDay = new Date(now()).toISOString().slice(0, 10);
+    return transaction(db, () => {
+      const used = db
+        .prepare("SELECT count(*) AS n FROM ai_calls WHERE household_id = ? AND utc_day = ? AND purpose = ?")
+        .get(household, utcDay, purpose).n;
+      if (used >= cap) throw new HttpError(429, refusal);
+      return db.prepare("INSERT INTO ai_calls (household_id, utc_day, purpose) VALUES (?, ?, ?) RETURNING id").get(household, utcDay, purpose);
+    });
+  }
+
+  function recordUsage(call, usage) {
+    db.prepare("UPDATE ai_calls SET input_tokens = ?, output_tokens = ? WHERE id = ?").run(usage.input_tokens, usage.output_tokens, call.id);
+  }
 
   api.post("/weeks/:start/suggest", async (req, res) => {
     const start = weekStart(req);
@@ -671,18 +725,7 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     if (!suggest) throw new HttpError(503, "Meal suggestions are not set up on this server.");
     if (!req.user.email_verified_at) throw new HttpError(403, "Confirm your email address to use meal suggestions.");
 
-    // The call is counted before it is made, so calls made at the same moment
-    // cannot all slip under the cap.
-    const utcDay = new Date(now()).toISOString().slice(0, 10);
-    const call = transaction(db, () => {
-      const used = db
-        .prepare("SELECT count(*) AS n FROM ai_calls WHERE household_id = ? AND utc_day = ?")
-        .get(req.household, utcDay).n;
-      if (used >= LIMITS.aiCallsPerDay) {
-        throw new HttpError(429, `You have used today's ${LIMITS.aiCallsPerDay} meal suggestions. More tomorrow.`);
-      }
-      return db.prepare("INSERT INTO ai_calls (household_id, utc_day) VALUES (?, ?) RETURNING id").get(req.household, utcDay);
-    });
+    const call = countAiCall(req.household, "suggest", LIMITS.aiCallsPerDay, `You have used today's ${LIMITS.aiCallsPerDay} meal suggestions. More tomorrow.`);
 
     const planned = entriesBetween(req.household, start, addDays(start, 6));
     const favorites = db
@@ -691,12 +734,194 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
       .map((r) => r.title);
     try {
       const { ideas, usage } = await suggest({ onHand: body.on_hand, planned, favorites, most: LIMITS.ideasPerCall });
-      db.prepare("UPDATE ai_calls SET input_tokens = ?, output_tokens = ? WHERE id = ?").run(
-        usage.input_tokens,
-        usage.output_tokens,
-        call.id,
-      );
+      recordUsage(call, usage);
       res.json({ ideas });
+    } catch (err) {
+      if (err instanceof AiError) throw new HttpError(502, err.message);
+      throw err;
+    }
+  });
+
+  // ---- orders ----
+
+  // The week's list as lines to order: what is not ticked off as got, each
+  // with the price and kind the household has for it.
+  //
+  // Food that does not keep (FRESH) is a line for each day it is needed, so it
+  // can be ordered close to that day; everything else is bought once for the
+  // week, on the first day it is needed.
+  function orderLines(household, start) {
+    const rows = weekRows(household, start);
+    const list = weekList(household, start, rows);
+    const checked = new Set(list.items.filter((item) => item.checked).map((item) => item.key));
+    const fresh = rows.filter((row) => FRESH.includes(row.section));
+    const perDay = weekDates(start).flatMap((day) =>
+      buildGroceryList(fresh.filter((row) => row.date === day)).map((item) => ({ ...item, checked: checked.has(item.key) })),
+    );
+    const perWeek = buildGroceryList(rows.filter((row) => !FRESH.includes(row.section))).map((item) => ({ ...item, checked: checked.has(item.key) }));
+    const facts = new Map(
+      db.prepare("SELECT name, price, price_by, kind, kind_by FROM item_facts WHERE household_id = ?").all(household).map((f) => [f.name, f]),
+    );
+    const line = (key, group, item, day) => {
+      const named = factKey(item.name);
+      const fact = facts.get(named);
+      return {
+        key,
+        keys: [key],
+        group,
+        fact: named,
+        name: item.name,
+        quantity: item.quantity ?? null,
+        unit: item.unit ?? "",
+        day,
+        checked: item.checked,
+        price: fact?.price ?? null,
+        price_set: fact?.price_by === "person",
+        // Until it is known otherwise an item is food, ordered for the day it is needed.
+        kind: fact?.kind ?? "food",
+        known: fact != null && fact.price != null && fact.kind != null,
+      };
+    };
+    const once = [
+      ...perWeek.map((item) => line(item.key, item.key, item, item.day)),
+      ...list.extras.map((extra) => line(`extra:${extra.id}`, `extra:${extra.id}`, extra, null)),
+    ];
+    // What is bought once for the week is bought with the first day any line of
+    // that name needs it, in whatever unit: flour by the cup on Monday and by
+    // the spoon on Saturday is one bag, in Monday's order. An added item
+    // belongs to no day, which puts the name in the first order.
+    const firstDay = new Map();
+    for (const item of once) {
+      const known = firstDay.get(item.fact);
+      firstDay.set(item.fact, known === undefined ? item.day : known == null || item.day == null ? null : known < item.day ? known : item.day);
+    }
+    return [
+      ...perDay.map((item) => line(`${item.key}@${item.day}`, item.key, item, item.day)),
+      ...once.map((item) => ({ ...item, day: firstDay.get(item.fact) })),
+    ].filter((item) => !item.checked);
+  }
+
+  // A line as the client is sent it.
+  const labelled = (item) => ({
+    key: item.key,
+    keys: item.keys,
+    name: item.name,
+    label: ingredientLabel(item),
+    day: item.day,
+    price: item.price,
+    price_set: item.price_set,
+    kind: item.kind,
+  });
+
+  api.get("/weeks/:start/orders", (req, res) => {
+    const start = weekStart(req);
+    const lines = orderLines(req.household, start);
+    const placed = new Set(
+      db
+        .prepare(`SELECT DISTINCT key FROM grocery_ordered WHERE household_id = ? AND ${NEAR_WEEK}`)
+        .all(req.household, start, start)
+        .map((row) => row.key),
+    );
+    const { order_minimum: minimum } = db.prepare("SELECT order_minimum FROM households WHERE id = ?").get(req.household);
+    const orders = buildOrders({
+      days: weekDates(start),
+      items: lines.filter((item) => !placed.has(item.key)),
+      minimum,
+      target: minimum + LIMITS.orderMargin,
+    });
+    res.json({
+      start,
+      minimum,
+      orders: orders.map((order) => ({ ...order, items: order.items.map(labelled) })),
+      ordered: mergeLines(lines.filter((item) => placed.has(item.key))).map(labelled),
+      // How many different things have no price or kind yet.
+      unknown: new Set(lines.filter((item) => !item.known).map((item) => item.fact)).size,
+    });
+  });
+
+  // Marks items of the week's list as put in an order, or takes the mark off.
+  api.put("/weeks/:start/orders/placed", (req, res) => {
+    const start = weekStart(req);
+    const body = parse(z.object({ keys: z.array(z.string().min(1).max(200)).min(1).max(LIMITS.ticksPerWeek), placed: z.boolean() }), req.body);
+    transaction(db, () => {
+      if (!body.placed) {
+        const remove = db.prepare(`DELETE FROM grocery_ordered WHERE household_id = ? AND ${NEAR_WEEK} AND key = ?`);
+        for (const key of body.keys) remove.run(req.household, start, start, key);
+        return;
+      }
+      // Only what is on the week's list can be marked.
+      const onList = new Set(orderLines(req.household, start).map((item) => item.key));
+      const add = db.prepare("INSERT OR IGNORE INTO grocery_ordered (household_id, week_start, key) VALUES (?, ?, ?)");
+      for (const key of body.keys) if (onList.has(key)) add.run(req.household, start, key);
+      const marks = db
+        .prepare(`SELECT count(*) AS n FROM grocery_ordered WHERE household_id = ? AND ${NEAR_WEEK}`)
+        .get(req.household, start, start).n;
+      if (marks > LIMITS.ticksPerWeek) throw new HttpError(400, `A week's list holds at most ${LIMITS.ticksPerWeek} ordered items.`);
+    });
+    res.json({ ok: true });
+  });
+
+  // Must run inside a transaction: the count and the write belong together.
+  // Returns false when the household already remembers as many items as it may.
+  function saveFact(household, name, change) {
+    const key = factKey(name);
+    const known = db.prepare("SELECT 1 FROM item_facts WHERE household_id = ? AND name = ?").get(household, key);
+    if (!known) {
+      const count = db.prepare("SELECT count(*) AS n FROM item_facts WHERE household_id = ?").get(household).n;
+      if (count >= LIMITS.itemFacts) return false;
+      db.prepare("INSERT INTO item_facts (household_id, name) VALUES (?, ?)").run(household, key);
+    }
+    // What the person set is never replaced by an estimate.
+    for (const column of ["price", "kind"]) {
+      if (change[column] == null) continue;
+      const guard = change.by === "estimate" ? ` AND ${column}_by = 'estimate'` : "";
+      db.prepare(`UPDATE item_facts SET ${column} = ?, ${column}_by = ? WHERE household_id = ? AND name = ?${guard}`).run(
+        change[column],
+        change.by,
+        household,
+        key,
+      );
+    }
+    return true;
+  }
+
+  // The person's own price or kind for an item, kept from then on.
+  api.put("/items/fact", (req, res) => {
+    const body = parse(
+      z.object({
+        name: text(120).min(1),
+        price: z.number().positive().max(1000).optional(),
+        kind: z.enum(["food", "household"]).optional(),
+      }),
+      req.body,
+    );
+    const saved = transaction(db, () => saveFact(req.household, body.name, { price: body.price, kind: body.kind, by: "person" }));
+    if (!saved) throw new HttpError(400, `Prices are remembered for at most ${LIMITS.itemFacts} items.`);
+    res.json({ ok: true });
+  });
+
+  // Asks for a price and a kind for the items of the week's list that have
+  // none yet, and remembers the answers.
+  api.post("/weeks/:start/orders/estimate", async (req, res) => {
+    const start = weekStart(req);
+    if (!price) throw new HttpError(503, "Price estimates are not set up on this server.");
+    if (!req.user.email_verified_at) throw new HttpError(403, "Confirm your email address to estimate prices.");
+    const unknown = new Map();
+    for (const item of orderLines(req.household, start)) {
+      if (!item.known && !unknown.has(item.fact)) unknown.set(item.fact, ingredientLabel(item));
+    }
+    const asked = [...unknown].slice(0, LIMITS.itemsPerPriceCall);
+    if (asked.length === 0) return res.json({ estimated: 0 });
+
+    const call = countAiCall(req.household, "price", LIMITS.priceCallsPerDay, `You have used today's ${LIMITS.priceCallsPerDay} price estimates. More tomorrow.`);
+    try {
+      const { items, usage } = await price({ items: asked.map(([, label]) => label) });
+      recordUsage(call, usage);
+      // Saved as far as the household's limit allows; the rest stay unknown.
+      const saved = transaction(db, () =>
+        asked.filter(([name], i) => items[i] && saveFact(req.household, name, { price: items[i].price, kind: items[i].kind, by: "estimate" })),
+      );
+      res.json({ estimated: saved.length });
     } catch (err) {
       if (err instanceof AiError) throw new HttpError(502, err.message);
       throw err;

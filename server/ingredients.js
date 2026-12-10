@@ -100,7 +100,8 @@ export function buildGroceryList(rows) {
     const key = groceryKey(row.name, row.unit);
     let item = items.get(key);
     if (!item) {
-      item = { key, name: row.name, unit: row.unit, quantity: null, section: row.section, recipes: [] };
+      // Rows arrive in date order, so the first row's date is the first day the item is needed.
+      item = { key, name: row.name, unit: row.unit, quantity: null, section: row.section, recipes: [], day: row.date ?? null };
       items.set(key, item);
     }
     if (row.quantity != null) item.quantity = (item.quantity ?? 0) + row.quantity;

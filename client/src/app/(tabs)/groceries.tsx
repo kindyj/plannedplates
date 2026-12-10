@@ -1,7 +1,8 @@
 import { useCallback, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
-import { Body, Button, Card, Check, Heading, Label, Loading, Notice, Screen, styles as ui } from '@/components/ui';
+import { OrdersView } from '@/components/orders';
+import { Body, Button, Card, Check, Chip, Heading, Label, Loading, Notice, Screen, styles as ui } from '@/components/ui';
 import { useLoad } from '@/hooks/use-load';
 import { useTheme } from '@/hooks/use-theme';
 import { api, formatIngredient, SECTIONS, type GroceryExtra, type GroceryItem } from '@/lib/api';
@@ -15,6 +16,7 @@ export default function GroceriesScreen() {
   const { week, weekStartsOn } = useSession();
   const [name, setName] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
+  const [view, setView] = useState<'list' | 'orders'>('list');
   const { data, setData, error, reload } = useLoad(useCallback(() => api<List>('GET', `/weeks/${week}/grocery`), [week]));
 
   // The tick shows at once; the list is read again only if saving it failed.
@@ -66,17 +68,23 @@ export default function GroceriesScreen() {
           {data ? ` · ${left} left to get` : ''}
         </Body>
       </View>
-      <Notice text={problem ?? error} danger />
-      {data === null && !error && <Loading />}
+      <View style={ui.wrap}>
+        <Chip title="List" selected={view === 'list'} onPress={() => setView('list')} />
+        <Chip title="Orders" selected={view === 'orders'} onPress={() => setView('orders')} />
+      </View>
+      {view === 'orders' && <OrdersView week={week} />}
+      {view === 'list' && <Notice text={problem ?? error} danger />}
+      {view === 'list' && data === null && !error && <Loading />}
 
-      {data?.items.length === 0 && (
+      {view === 'list' && data?.items.length === 0 && (
         <Card>
           <Body>Nothing from this week’s meals yet.</Body>
           <Body muted>Plan a recipe this week and its ingredients appear here, added up.</Body>
         </Card>
       )}
 
-      {data &&
+      {view === 'list' &&
+        data &&
         SECTIONS.map((section) => {
           const items = data.items.filter((i) => i.section === section);
           if (items.length === 0) return null;
@@ -97,7 +105,7 @@ export default function GroceriesScreen() {
           );
         })}
 
-      {data && (
+      {view === 'list' && data && (
         <Card>
           <Label>Also on the list</Label>
           {data.extras.map((extra) => (
