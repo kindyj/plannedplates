@@ -62,10 +62,9 @@ const EntryBody = z.object({
   note: text(500).default(""),
 });
 
-export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, trustProxy = 0, now = Date.now }) {
+export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, visitorHeader, now = Date.now }) {
   const app = express();
   app.disable("x-powered-by");
-  app.set("trust proxy", trustProxy);
 
   const signInByEmail = createThrottle({ limit: 10, windowMs: MINUTES_15, now });
   const authByAddress = createThrottle({ limit: 40, windowMs: MINUTES_15, now });
@@ -144,8 +143,14 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
   // exists either way, and the person can ask for the email again.
   const sendQuietly = (promise) => promise.catch((err) => console.error("email not sent:", err.message));
 
+  // Behind a proxy every request arrives from the proxy's address, and the
+  // proxy names the visitor in a header (Cloudflare: CF-Connecting-IP). The
+  // header is only as good as the host's rule that nothing but that proxy can
+  // reach the server: anyone who can connect directly can write what they like.
+  const visitorOf = (req) => (visitorHeader && req.get(visitorHeader)) || req.socket.remoteAddress;
+
   function limitAddress(req) {
-    if (!authByAddress.take(req.ip)) throw new HttpError(429, "Too many attempts. Try again in 15 minutes.");
+    if (!authByAddress.take(visitorOf(req))) throw new HttpError(429, "Too many attempts. Try again in 15 minutes.");
   }
 
   // ---- signed-out routes ----
