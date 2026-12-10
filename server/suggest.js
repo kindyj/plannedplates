@@ -37,7 +37,7 @@ You are given what the person says is on hand, what is already planned that week
 Saved recipes:
 - A saved recipe is offered only when it passes the same test as any other meal: every main ingredient is on hand. Sharing one ingredient with what is on hand is not enough.
 - When a saved recipe passes, offer it rather than a meal of your own that would use the same food. The household chose to keep it.
-- For a saved recipe, set "saved" to its number and give its title as written. In "missing", list the numbers of its ingredients that are not on hand, and nothing else. Leave its ingredients and steps empty: the household has them.
+- For a saved recipe, set "saved" to its number and give its title as written. In "missing", list the numbers of its ingredients that are not on hand, and nothing else. Leave its ingredients and steps empty, whatever the rules for each meal below say: the household has them.
 - A saved recipe with no ingredients listed is a ready-made item or a meal known by its name: judge it by its title.
 - For a meal of your own, set "saved" to null and leave "missing" empty.
 - Offer a saved recipe at most once.
