@@ -3,7 +3,7 @@ import { join } from "node:path";
 import express from "express";
 import { z } from "zod";
 import { bearerToken, hashPassword, hashToken, newToken, SESSION_DAYS, verifyPassword } from "./auth.js";
-import { addDays, daysBetween, isDate, weekDates } from "./dates.js";
+import { addDays, daysBetween, isDate, weekDates, weekdayName } from "./dates.js";
 import { transaction } from "./db.js";
 import { buildGroceryList, guessSection, parseIngredients, SECTIONS } from "./ingredients.js";
 import { AiError, SLOTS } from "./suggest.js";
@@ -60,7 +60,13 @@ const EntryBody = z.object({
   recipe_id: z.number().int().positive().nullable().default(null),
   title: text(120).default(""),
   note: text(500).default(""),
+  role: z.enum(["main", "side"]).default("main"),
+  // Keeps the meal on the plan and off the grocery list.
+  have: z.boolean().default(false),
 });
+
+const ENTRY_COLUMNS = "id, date, slot, recipe_id, title, note, role, have";
+const entryOut = (row) => row && { ...row, have: row.have === 1 };
 
 export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, visitorHeader, now = Date.now }) {
   const app = express();
@@ -368,10 +374,9 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
 
   const entriesBetween = (household, from, to) =>
     db
-      .prepare(
-        "SELECT id, date, slot, recipe_id, title, note FROM plan_entries WHERE household_id = ? AND date BETWEEN ? AND ? ORDER BY date, id",
-      )
-      .all(household, from, to);
+      .prepare(`SELECT ${ENTRY_COLUMNS} FROM plan_entries WHERE household_id = ? AND date BETWEEN ? AND ? ORDER BY date, id`)
+      .all(household, from, to)
+      .map(entryOut);
 
   // Must run inside a transaction when called more than once.
   function addEntry(household, entry) {
@@ -379,11 +384,13 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
       .prepare("SELECT count(*) AS n FROM plan_entries WHERE household_id = ? AND date = ?")
       .get(household, entry.date).n;
     if (count >= LIMITS.entriesPerDay) throw new HttpError(400, `A day holds at most ${LIMITS.entriesPerDay} meals.`);
-    return db
-      .prepare(
-        "INSERT INTO plan_entries (household_id, date, slot, recipe_id, title, note) VALUES (?, ?, ?, ?, ?, ?) RETURNING id, date, slot, recipe_id, title, note",
-      )
-      .get(household, entry.date, entry.slot, entry.recipe_id, entry.title, entry.note);
+    return entryOut(
+      db
+        .prepare(
+          `INSERT INTO plan_entries (household_id, date, slot, recipe_id, title, note, role, have) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING ${ENTRY_COLUMNS}`,
+        )
+        .get(household, entry.date, entry.slot, entry.recipe_id, entry.title, entry.note, entry.role ?? "main", entry.have ? 1 : 0),
+    );
   }
 
   // An entry is either one of the household's recipes or a title typed in.
@@ -407,11 +414,33 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     const entry = resolveEntry(req, parse(EntryBody, req.body));
     const updated = db
       .prepare(
-        "UPDATE plan_entries SET date = ?, slot = ?, recipe_id = ?, title = ?, note = ? WHERE id = ? AND household_id = ? RETURNING id, date, slot, recipe_id, title, note",
+        `UPDATE plan_entries SET date = ?, slot = ?, recipe_id = ?, title = ?, note = ?, role = ?, have = ? WHERE id = ? AND household_id = ? RETURNING ${ENTRY_COLUMNS}`,
       )
-      .get(entry.date, entry.slot, entry.recipe_id, entry.title, entry.note, Number(req.params.id), req.household);
+      .get(entry.date, entry.slot, entry.recipe_id, entry.title, entry.note, entry.role, entry.have ? 1 : 0, Number(req.params.id), req.household);
     if (!updated) throw new HttpError(404, "That meal was not found.");
-    res.json({ entry: updated });
+    res.json({ entry: entryOut(updated) });
+  });
+
+  // Turns a typed meal into one of the household's recipes, keeping its place on the plan.
+  api.put("/plan/:id/recipe", (req, res) => {
+    const body = parse(z.object({ recipe_id: z.number().int().positive() }), req.body);
+    const recipe = ownRecipe(req, body.recipe_id);
+    const updated = db
+      .prepare(`UPDATE plan_entries SET recipe_id = ?, title = ? WHERE id = ? AND household_id = ? RETURNING ${ENTRY_COLUMNS}`)
+      .get(recipe.id, recipe.title, Number(req.params.id), req.household);
+    if (!updated) throw new HttpError(404, "That meal was not found.");
+    res.json({ entry: entryOut(updated) });
+  });
+
+  // The names typed for meals before, newest first, so they can be offered again.
+  api.get("/plan/titles", (req, res) => {
+    const titles = db
+      .prepare(
+        `SELECT title, role FROM plan_entries WHERE household_id = ? AND recipe_id IS NULL
+         GROUP BY lower(title), role ORDER BY max(id) DESC LIMIT 200`,
+      )
+      .all(req.household);
+    res.json({ titles });
   });
 
   api.delete("/plan/:id", (req, res) => {
@@ -434,7 +463,8 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
           addDays(start, 6),
         );
       }
-      for (const entry of source) addEntry(req.household, { ...entry, date: addDays(entry.date, shift) });
+      // "Have it" described the week copied from, so the copy starts on the list.
+      for (const entry of source) addEntry(req.household, { ...entry, date: addDays(entry.date, shift), have: false });
     });
     res.json({ start, entries: entriesBetween(req.household, start, addDays(start, 6)) });
   });
@@ -479,10 +509,26 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
          FROM plan_entries p
          JOIN recipes r ON r.id = p.recipe_id
          JOIN recipe_ingredients i ON i.recipe_id = r.id
-         WHERE p.household_id = ? AND p.date BETWEEN ? AND ?
+         WHERE p.household_id = ? AND p.date BETWEEN ? AND ? AND p.have = 0
          ORDER BY p.date, p.id, i.position`,
       )
       .all(req.household, start, addDays(start, 6));
+    // A meal typed without a recipe is bought as it is named: one item,
+    // labelled with the day it is for.
+    const typed = db
+      .prepare(
+        `SELECT date, slot, title FROM plan_entries
+         WHERE household_id = ? AND date BETWEEN ? AND ? AND recipe_id IS NULL AND have = 0
+         ORDER BY date, id`,
+      )
+      .all(req.household, start, addDays(start, 6))
+      .map((meal) => ({
+        quantity: null,
+        unit: "",
+        name: meal.title,
+        section: guessSection(meal.title),
+        recipe_title: `${weekdayName(meal.date)} ${meal.slot}`,
+      }));
     const checked = new Set(
       db
         .prepare("SELECT key FROM grocery_checks WHERE household_id = ? AND week_start = ?")
@@ -494,7 +540,7 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
       .all(req.household, start);
     res.json({
       start,
-      items: buildGroceryList(rows).map((item) => ({ ...item, checked: checked.has(item.key) })),
+      items: buildGroceryList([...rows, ...typed]).map((item) => ({ ...item, checked: checked.has(item.key) })),
       extras: extras.map((e) => ({ ...e, checked: e.checked === 1 })),
     });
   });

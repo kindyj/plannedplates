@@ -14,7 +14,20 @@ export type User = { id: number; email: string; email_verified: boolean };
 export type Ingredient = { quantity: number | null; unit: string; name: string; section?: string };
 export type RecipeSummary = { id: number; title: string; servings: number | null; favorite: boolean };
 export type Recipe = RecipeSummary & { steps: string; notes: string; ingredients: Ingredient[] };
-export type Entry = { id: number; date: string; slot: Slot; recipe_id: number | null; title: string; note: string };
+export type Role = 'main' | 'side';
+export type Entry = {
+  id: number;
+  date: string;
+  slot: Slot;
+  recipe_id: number | null;
+  title: string;
+  note: string;
+  role: Role;
+  // On the plan but off the grocery list.
+  have: boolean;
+};
+// A meal name typed before without a recipe.
+export type PastTitle = { title: string; role: Role };
 export type GroceryItem = Ingredient & { key: string; section: string; checked: boolean; recipes: string[] };
 export type GroceryExtra = { id: number; name: string; checked: boolean };
 export type SuggestedMeal = {

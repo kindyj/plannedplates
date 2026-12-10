@@ -2,7 +2,7 @@ import { router } from 'expo-router';
 import { useCallback, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { Body, Button, Card, confirm, Heading, Label, Loading, Notice, Screen, styles as ui } from '@/components/ui';
+import { Body, Button, Card, Chip, confirm, Heading, Label, Loading, Notice, Screen, styles as ui } from '@/components/ui';
 import { useLoad } from '@/hooks/use-load';
 import { useTheme } from '@/hooks/use-theme';
 import { api, SLOTS, type Entry } from '@/lib/api';
@@ -20,6 +20,13 @@ export default function PlanScreen() {
   async function remove(entry: Entry) {
     setData({ entries: entries.filter((e) => e.id !== entry.id) });
     await api('DELETE', `/plan/${entry.id}`).catch((err) => setProblem(err.message));
+    reload();
+  }
+
+  async function toggleHave(entry: Entry) {
+    const changed = { ...entry, have: !entry.have };
+    setData({ entries: entries.map((e) => (e.id === entry.id ? changed : e)) });
+    await api('PUT', `/plan/${entry.id}`, changed).catch((err) => setProblem(err.message));
     reload();
   }
 
@@ -82,17 +89,31 @@ export default function PlanScreen() {
               {SLOTS.map((slot) =>
                 meals
                   .filter((e) => e.slot === slot)
+                  // A side sits under the dish it goes with.
+                  .sort((a, b) => Number(a.role === 'side') - Number(b.role === 'side'))
                   .map((entry) => (
                     <View key={entry.id} style={styles.meal}>
-                      <Pressable
-                        style={ui.grow}
-                        disabled={entry.recipe_id == null}
-                        accessibilityRole={entry.recipe_id == null ? undefined : 'link'}
-                        onPress={() => router.push(`/recipe/${entry.recipe_id}`)}>
-                        <Label>{slot}</Label>
-                        <Body>{entry.title}</Body>
-                        {entry.note ? <Body muted>{entry.note}</Body> : null}
-                      </Pressable>
+                      <View style={ui.grow}>
+                        <Pressable
+                          disabled={entry.recipe_id == null}
+                          accessibilityRole={entry.recipe_id == null ? undefined : 'link'}
+                          onPress={() => router.push(`/recipe/${entry.recipe_id}`)}>
+                          <Label>{entry.role === 'side' ? 'side' : slot}</Label>
+                          <Body muted={entry.have}>{entry.title}</Body>
+                          {entry.note ? <Body muted>{entry.note}</Body> : null}
+                        </Pressable>
+                        {entry.recipe_id == null && (
+                          <Pressable
+                            accessibilityRole="link"
+                            hitSlop={8}
+                            onPress={() =>
+                              router.push({ pathname: '/recipe/[id]', params: { id: 'new', title: entry.title, entry: String(entry.id) } })
+                            }>
+                            <Text style={[styles.link, { color: theme.accent }]}>Make a recipe</Text>
+                          </Pressable>
+                        )}
+                      </View>
+                      <Chip title="Have it" selected={entry.have} onPress={() => toggleHave(entry)} />
                       <Pressable
                         accessibilityRole="button"
                         accessibilityLabel={`Remove ${entry.title}`}
@@ -133,4 +154,5 @@ const styles = StyleSheet.create({
   addText: { fontSize: 15, fontWeight: '700' },
   meal: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingTop: 8 },
   remove: { fontSize: 28, lineHeight: 30, paddingHorizontal: 4 },
+  link: { fontSize: 14, fontWeight: '600', paddingTop: 2 },
 });

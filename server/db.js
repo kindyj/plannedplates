@@ -96,7 +96,23 @@ export function openDb(path, journalMode = "WAL") {
   db.exec("PRAGMA foreign_keys = ON");
   if (path !== ":memory:") db.exec(`PRAGMA journal_mode = ${journalMode}`);
   db.exec(SCHEMA);
+  for (const [table, column, definition] of ADDED_COLUMNS) addColumn(db, table, column, definition);
   return db;
+}
+
+// Columns added after the first version. CREATE TABLE IF NOT EXISTS leaves an
+// existing table as it is, so each of these is added to it here, once. A new
+// column goes in this list, not in SCHEMA.
+const ADDED_COLUMNS = [
+  // A side is planned beside a main dish in the same slot.
+  ["plan_entries", "role", "TEXT NOT NULL DEFAULT 'main' CHECK (role IN ('main', 'side'))"],
+  // 1 keeps the meal on the plan and off the grocery list.
+  ["plan_entries", "have", "INTEGER NOT NULL DEFAULT 0"],
+];
+
+function addColumn(db, table, column, definition) {
+  const present = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
+  if (!present) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 
 // Runs fn inside one transaction. fn must be synchronous: a transaction held

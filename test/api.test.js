@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 import { createApp, LIMITS } from "../server/app.js";
 import { openDb } from "../server/db.js";
@@ -187,6 +191,12 @@ test("one household cannot read or change another's recipes and plan", async () 
   assert.equal(hijack.status, 404);
   await call("DELETE", `/plan/${entry.id}`, { token: other.token });
   assert.equal((await call("GET", "/weeks/2026-12-07", { token: owner.token })).body.entries.length, 1);
+
+  await call("POST", "/plan", { token: owner.token, body: { date: "2026-12-08", slot: "dinner", title: "Secret pizza" } });
+  assert.deepEqual((await call("GET", "/plan/titles", { token: other.token })).body.titles, []);
+  const theirs = (await call("POST", "/recipes", { token: other.token, body: { title: "Theirs" } })).body.recipe;
+  assert.equal((await call("PUT", `/plan/${entry.id}/recipe`, { token: other.token, body: { recipe_id: theirs.id } })).status, 404);
+  assert.equal((await call("PUT", `/plan/${entry.id}/recipe`, { token: owner.token, body: { recipe_id: theirs.id } })).status, 404);
 });
 
 test("a week holds typed meals and recipes, and a renamed recipe renames its planned meals", async () => {
@@ -259,6 +269,68 @@ test("the grocery list comes from the week's recipes and remembers what is ticke
   assert.deepEqual(nextWeek.extras, []);
 });
 
+test("a typed meal is a grocery item for its day, until it is marked as already had", async () => {
+  const { token } = await signUp();
+  const chili = (await call("POST", "/recipes", { token, body: { title: "Chili", ingredients_text: "2 onions" } })).body.recipe;
+  const pizza = (await call("POST", "/plan", { token, body: { date: "2026-12-08", slot: "dinner", title: "Frozen pizza" } })).body.entry;
+  await call("POST", "/plan", { token, body: { date: "2026-12-11", slot: "dinner", title: "frozen pizza" } });
+  const planned = (await call("POST", "/plan", { token, body: { date: "2026-12-09", slot: "dinner", recipe_id: chili.id } })).body.entry;
+  assert.equal(pizza.have, false);
+
+  const names = async () =>
+    (await call("GET", "/weeks/2026-12-07/grocery", { token })).body.items.map((i) => [i.name, i.section, i.quantity, i.recipes]);
+  assert.deepEqual(await names(), [
+    ["onions", "produce", 2, ["Chili"]],
+    ["Frozen pizza", "frozen", null, ["Tuesday dinner", "Friday dinner"]],
+  ]);
+
+  const had = await call("PUT", `/plan/${pizza.id}`, { token, body: { ...pizza, have: true } });
+  assert.equal(had.body.entry.have, true);
+  await call("PUT", `/plan/${planned.id}`, { token, body: { ...planned, have: true } });
+  assert.deepEqual(await names(), [["frozen pizza", "frozen", null, ["Friday dinner"]]]);
+
+  const copied = (await call("POST", "/weeks/2026-12-14/copy", { token, body: { from: "2026-12-07" } })).body.entries;
+  assert.deepEqual(copied.map((e) => e.have), [false, false, false], "a copied week starts on the list");
+});
+
+test("dinner can have a side, typed names are offered again, and a typed meal can become a recipe", async () => {
+  const { token } = await signUp();
+  await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", title: "Meatloaf" } });
+  const side = (await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", title: "Green beans", role: "side" } })).body.entry;
+  await call("POST", "/plan", { token, body: { date: "2026-12-08", slot: "dinner", title: "meatloaf" } });
+  assert.equal((await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", title: "x", role: "dessert" } })).status, 400);
+
+  const week = (await call("GET", "/weeks/2026-12-07", { token })).body.entries;
+  assert.deepEqual(week.map((e) => [e.title, e.role]), [["Meatloaf", "main"], ["Green beans", "side"], ["meatloaf", "main"]]);
+
+  const titles = (await call("GET", "/plan/titles", { token })).body.titles;
+  assert.deepEqual(titles.map((t) => [t.title.toLowerCase(), t.role]), [["meatloaf", "main"], ["green beans", "side"]]);
+
+  const recipe = (await call("POST", "/recipes", { token, body: { title: "Garlicky green beans", ingredients_text: "1 lb green beans" } })).body.recipe;
+  const linked = (await call("PUT", `/plan/${side.id}/recipe`, { token, body: { recipe_id: recipe.id } })).body.entry;
+  assert.deepEqual([linked.title, linked.recipe_id, linked.role, linked.date], ["Garlicky green beans", recipe.id, "side", "2026-12-07"]);
+  const list = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body.items.map((i) => i.name);
+  assert.deepEqual(list, ["green beans", "Meatloaf"]);
+});
+
+test("a database from the first version gains the plan's new columns when it is opened", () => {
+  const dir = mkdtempSync(join(tmpdir(), "plates-"));
+  const path = join(dir, "old.db");
+  const old = new DatabaseSync(path);
+  old.exec(`CREATE TABLE households (id INTEGER PRIMARY KEY);
+    CREATE TABLE plan_entries (id INTEGER PRIMARY KEY, household_id INTEGER NOT NULL, date TEXT NOT NULL, slot TEXT NOT NULL,
+      recipe_id INTEGER, title TEXT NOT NULL, note TEXT NOT NULL DEFAULT '');
+    INSERT INTO households (id) VALUES (1);
+    INSERT INTO plan_entries (household_id, date, slot, title) VALUES (1, '2026-12-07', 'dinner', 'Old meal');`);
+  old.close();
+
+  openDb(path).close();
+  const opened = openDb(path);
+  assert.deepEqual({ ...opened.prepare("SELECT title, role, have FROM plan_entries").get() }, { title: "Old meal", role: "main", have: 0 });
+  opened.close();
+  rmSync(dir, { recursive: true });
+});
+
 test("meal suggestions need a confirmed email, stay inside the week and stop at the daily cap", async () => {
   const person = await signUp();
   const { token } = person;
@@ -287,7 +359,7 @@ test("meal suggestions need a confirmed email, stay inside the week and stop at 
   const recipes = (await call("GET", "/recipes", { token })).body.recipes;
   assert.deepEqual(recipes.map((r) => r.title), ["Lentil soup"]);
   const grocery = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body.items;
-  assert.deepEqual(grocery.map((i) => [i.quantity, i.unit, i.name]), [[1, "cup", "lentils"]]);
+  assert.deepEqual(grocery.map((i) => [i.quantity, i.unit, i.name]), [[null, "", "Chili"], [1, "cup", "lentils"]]);
 });
 
 test("deleting an account needs the password and takes the household's data with it", async () => {

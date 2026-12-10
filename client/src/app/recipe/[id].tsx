@@ -20,10 +20,12 @@ const toDraft = (recipe: Recipe): Draft => ({
 });
 
 export default function RecipeScreen() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+  // title and entry arrive from a typed meal on the plan that is being made
+  // into a recipe: the recipe starts with that name and the meal is linked to it.
+  const { id, title, entry } = useLocalSearchParams<{ id: string; title?: string; entry?: string }>();
   const isNew = id === 'new';
   const [recipe, setRecipe] = useState<Recipe | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(isNew ? EMPTY : null);
+  const [draft, setDraft] = useState<Draft | null>(isNew ? { ...EMPTY, title: title ?? '' } : null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
 
@@ -52,6 +54,7 @@ export default function RecipeScreen() {
     try {
       if (isNew) {
         const created = await api<{ recipe: Recipe }>('POST', '/recipes', body);
+        if (entry) await api('PUT', `/plan/${entry}/recipe`, { recipe_id: created.recipe.id });
         router.replace(`/recipe/${created.recipe.id}`);
         return;
       }
