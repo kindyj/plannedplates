@@ -10,7 +10,8 @@ export const SLOTS = ['breakfast', 'lunch', 'dinner', 'snack'] as const;
 export type Slot = (typeof SLOTS)[number];
 export const SECTIONS = ['produce', 'meat', 'dairy', 'bakery', 'pantry', 'frozen', 'other'] as const;
 
-export type User = { id: number; email: string; email_verified: boolean };
+// week_starts_on is numbered as JavaScript numbers weekdays: 0 is Sunday.
+export type User = { id: number; email: string; email_verified: boolean; week_starts_on: number };
 export type Ingredient = { quantity: number | null; unit: string; name: string; section?: string };
 export type RecipeSummary = { id: number; title: string; servings: number | null; favorite: boolean };
 export type Recipe = RecipeSummary & { steps: string; notes: string; ingredients: Ingredient[] };

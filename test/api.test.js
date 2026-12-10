@@ -83,7 +83,7 @@ async function verify(person) {
 test("a person signs up, signs out and signs back in", async () => {
   const person = await signUp();
   const me = await call("GET", "/me", { token: person.token });
-  assert.deepEqual(me.body.user, { id: me.body.user.id, email: person.email, email_verified: false });
+  assert.deepEqual(me.body.user, { id: me.body.user.id, email: person.email, email_verified: false, week_starts_on: 1 });
 
   await call("POST", "/auth/signout", { token: person.token });
   assert.equal((await call("GET", "/me", { token: person.token })).status, 401);
@@ -551,4 +551,42 @@ test("the website serves its files, the app's page for a screen, and 404 for a f
     await new Promise((resolve) => site.close(resolve));
     rmSync(webDir, { recursive: true, force: true });
   }
+});
+
+test("a household chooses the day its week starts on, and a week's ticks and added items move with it", async () => {
+  const { token } = await signUp();
+  assert.equal((await call("GET", "/me", { token })).body.user.week_starts_on, 1, "Monday unless chosen");
+
+  // The week of Monday 2026-12-07, with one added item and one tick.
+  await call("POST", "/plan", { token, body: { date: "2026-12-10", slot: "dinner", title: "Frozen pizza" } });
+  await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "Case of water" } });
+  const before = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body;
+  await call("PUT", "/weeks/2026-12-07/grocery/check", { token, body: { key: before.items[0].key, checked: true } });
+
+  for (const bad of [7, -1, 1.5, "3"]) {
+    assert.equal((await call("PUT", "/household", { token, body: { week_starts_on: bad } })).status, 400);
+  }
+  const changed = await call("PUT", "/household", { token, body: { week_starts_on: 3 } });
+  assert.equal(changed.status, 200);
+  assert.equal(changed.body.user.week_starts_on, 3);
+  assert.equal((await call("GET", "/me", { token })).body.user.week_starts_on, 3);
+
+  // Wednesday 2026-12-09 starts the week that keeps most of the old one's days.
+  const wednesday = (await call("GET", "/weeks/2026-12-09/grocery", { token })).body;
+  assert.deepEqual(wednesday.extras.map((e) => e.name), ["Case of water"]);
+  assert.deepEqual(wednesday.items.map((i) => [i.name, i.checked]), [["Frozen pizza", true]]);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-02/grocery", { token })).body.extras, []);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras, []);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-09", { token })).body.entries.map((e) => e.date), ["2026-12-10"]);
+
+  // Back to Monday: the same week again.
+  await call("PUT", "/household", { token, body: { week_starts_on: 1 } });
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras.map((e) => e.name), ["Case of water"]);
+
+  // Another household is untouched.
+  const other = await signUp();
+  await call("POST", "/weeks/2026-12-07/grocery/extras", { token: other.token, body: { name: "Soap" } });
+  await call("PUT", "/household", { token, body: { week_starts_on: 5 } });
+  assert.equal((await call("GET", "/me", { token: other.token })).body.user.week_starts_on, 1);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/grocery", { token: other.token })).body.extras.map((e) => e.name), ["Soap"]);
 });

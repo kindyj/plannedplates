@@ -12,7 +12,7 @@ type List = { items: GroceryItem[]; extras: GroceryExtra[] };
 
 export default function GroceriesScreen() {
   const theme = useTheme();
-  const { week } = useSession();
+  const { week, weekStartsOn } = useSession();
   const [name, setName] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
   const { data, setData, error, reload } = useLoad(useCallback(() => api<List>('GET', `/weeks/${week}/grocery`), [week]));
@@ -62,7 +62,7 @@ export default function GroceriesScreen() {
       <View>
         <Heading>Groceries</Heading>
         <Body muted>
-          {weekLabel(week)}
+          {weekLabel(week, weekStartsOn)}
           {data ? ` · ${left} left to get` : ''}
         </Body>
       </View>

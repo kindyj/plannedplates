@@ -120,7 +120,12 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     throw new HttpError(400, `${issue.path.join(".") || "request"} ${issue.message}`);
   };
 
-  const publicUser = (user) => ({ id: user.id, email: user.email, email_verified: user.email_verified_at != null });
+  const publicUser = (user) => ({
+    id: user.id,
+    email: user.email,
+    email_verified: user.email_verified_at != null,
+    week_starts_on: db.prepare("SELECT week_starts_on FROM households WHERE id = ?").get(user.household_id).week_starts_on,
+  });
 
   function startSession(userId) {
     const token = newToken();
@@ -276,6 +281,25 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
     if (!mailByAddress.take(req.user.email)) throw new HttpError(429, "Too many emails. Try again in 15 minutes.");
     await sendVerification(req.user);
     res.json({ ok: true });
+  });
+
+  // Changes the day the household's week starts on. A week's ticks and added
+  // items are stored against the week's first date, so they move to the new
+  // week that holds the middle of the old one, which is the week that keeps
+  // most of its days.
+  api.put("/household", (req, res) => {
+    const { week_starts_on: day } = parse(z.object({ week_starts_on: z.number().int().min(0).max(6) }), req.body);
+    transaction(db, () => {
+      db.prepare("UPDATE households SET week_starts_on = ? WHERE id = ?").run(day, req.household);
+      for (const table of ["grocery_checks", "grocery_extras"]) {
+        db.prepare(
+          `UPDATE OR REPLACE ${table}
+           SET week_start = date(week_start, '+3 days', '-' || ((strftime('%w', date(week_start, '+3 days')) - ? + 7) % 7) || ' days')
+           WHERE household_id = ?`,
+        ).run(day, req.household);
+      }
+    });
+    res.json({ user: publicUser(req.user) });
   });
 
   api.delete("/account", async (req, res) => {

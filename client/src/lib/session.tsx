@@ -10,9 +10,12 @@ type Session = {
   signUp: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
   refresh: () => Promise<void>;
+  // The day the household's week starts on: 0 is Sunday.
+  weekStartsOn: number;
   // The week on screen, shared by the Plan and Groceries tabs.
   week: string;
   setWeek: (start: string) => void;
+  setWeekStartsOn: (day: number) => Promise<void>;
 };
 
 const SessionContext = createContext<Session | null>(null);
@@ -25,7 +28,11 @@ export function useSession() {
 
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null | undefined>(undefined);
-  const [week, setWeek] = useState(() => weekStartOf(today()));
+  // The week the person moved to, kept only while the week still starts on the
+  // day it did then; otherwise the screen shows the week that holds today.
+  const [picked, setPicked] = useState<{ startsOn: number; week: string } | null>(null);
+  const weekStartsOn = user?.week_starts_on ?? 1;
+  const week = picked?.startsOn === weekStartsOn ? picked.week : weekStartOf(today(), weekStartsOn);
 
   const refresh = useCallback(async () => {
     const { user } = await api<{ user: User }>('GET', '/me');
@@ -49,8 +56,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     };
     return {
       user,
+      weekStartsOn,
       week,
-      setWeek,
+      setWeek: (start: string) => setPicked({ startsOn: weekStartsOn, week: start }),
+      setWeekStartsOn: async (day: number) => {
+        const result = await api<{ user: User }>('PUT', '/household', { week_starts_on: day });
+        setUser(result.user);
+      },
       refresh,
       signIn: enter('/auth/signin'),
       signUp: enter('/auth/signup'),
@@ -60,7 +72,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         setUser(null);
       },
     };
-  }, [user, week, refresh]);
+  }, [user, week, weekStartsOn, refresh]);
 
   return <SessionContext value={session}>{children}</SessionContext>;
 }
