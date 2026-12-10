@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
-import { createApp, LIMITS } from "../server/app.js";
+import { createApp, LIMITS, TITLES_SQL } from "../server/app.js";
 import { openDb } from "../server/db.js";
 
 // Drives the real HTTP API against an in-memory database, with email and the
@@ -339,8 +339,27 @@ test("names offered again come from the newest typed meals only", async () => {
   for (let i = 0; i < LIMITS.titlesLookedBack; i++) insert.run(household);
   const titles = (await call("GET", "/plan/titles", { token })).body.titles;
   assert.deepEqual(titles.map((t) => t.title), ["Recent"]);
-  const plan = db.prepare("EXPLAIN QUERY PLAN SELECT id FROM plan_entries WHERE household_id = ? AND recipe_id IS NULL ORDER BY id DESC LIMIT 5").all(household);
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${TITLES_SQL}`).all(household);
   assert.match(plan.map((row) => row.detail).join(" "), /plan_household_recipe/);
+});
+
+test("a meal moved to another day counts against that day's limit", async () => {
+  const { token } = await signUp();
+  for (let i = 0; i < LIMITS.entriesPerDay; i++) {
+    await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "snack", title: `Snack ${i}` } });
+  }
+  const other = (await call("POST", "/plan", { token, body: { date: "2026-12-08", slot: "dinner", title: "Stew" } })).body.entry;
+  assert.equal((await call("PUT", `/plan/${other.id}`, { token, body: { ...other, date: "2026-12-07" } })).status, 400);
+  assert.equal((await call("PUT", `/plan/${other.id}`, { token, body: { ...other, note: "double batch" } })).status, 200);
+  const week = (await call("GET", "/weeks/2026-12-07", { token })).body.entries;
+  assert.equal(week.filter((e) => e.date === "2026-12-07").length, LIMITS.entriesPerDay);
+  assert.equal(week.find((e) => e.id === other.id).date, "2026-12-08");
+});
+
+test("a database waits for another connection's lock instead of failing at once", () => {
+  const opened = openDb(":memory:");
+  assert.equal(Object.values(opened.prepare("PRAGMA busy_timeout").get())[0], 5000);
+  opened.close();
 });
 
 test("a database from the first version gains the plan's new columns when it is opened", () => {

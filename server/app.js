@@ -74,6 +74,13 @@ const SideBody = z.object({
 });
 
 const ENTRY_COLUMNS = "id, date, slot, recipe_id, title, note, role, have";
+
+// The names typed for meals before, newest first, read from the newest typed
+// meals only so the cost does not grow with a household's history.
+export const TITLES_SQL = `SELECT title, role FROM (
+    SELECT id, title, role FROM plan_entries WHERE household_id = ? AND recipe_id IS NULL
+    ORDER BY id DESC LIMIT ${LIMITS.titlesLookedBack}
+  ) GROUP BY lower(title), role ORDER BY max(id) DESC LIMIT 200`;
 const entryOut = (row) => row && { ...row, have: row.have === 1 };
 
 export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, visitorHeader, now = Date.now }) {
@@ -386,12 +393,14 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
       .all(household, from, to)
       .map(entryOut);
 
+  function requireRoomOn(household, day) {
+    const count = db.prepare("SELECT count(*) AS n FROM plan_entries WHERE household_id = ? AND date = ?").get(household, day).n;
+    if (count >= LIMITS.entriesPerDay) throw new HttpError(400, `A day holds at most ${LIMITS.entriesPerDay} meals.`);
+  }
+
   // Must run inside a transaction when called more than once.
   function addEntry(household, entry) {
-    const count = db
-      .prepare("SELECT count(*) AS n FROM plan_entries WHERE household_id = ? AND date = ?")
-      .get(household, entry.date).n;
-    if (count >= LIMITS.entriesPerDay) throw new HttpError(400, `A day holds at most ${LIMITS.entriesPerDay} meals.`);
+    requireRoomOn(household, entry.date);
     return entryOut(
       db
         .prepare(
@@ -428,12 +437,18 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
 
   api.put("/plan/:id", (req, res) => {
     const entry = resolveEntry(req, parse(EntryBody, req.body));
-    const updated = db
-      .prepare(
-        `UPDATE plan_entries SET date = ?, slot = ?, recipe_id = ?, title = ?, note = ?, role = ?, have = ? WHERE id = ? AND household_id = ? RETURNING ${ENTRY_COLUMNS}`,
-      )
-      .get(entry.date, entry.slot, entry.recipe_id, entry.title, entry.note, entry.role, entry.have ? 1 : 0, Number(req.params.id), req.household);
-    if (!updated) throw new HttpError(404, "That meal was not found.");
+    const id = Number(req.params.id);
+    const updated = transaction(db, () => {
+      const current = db.prepare("SELECT date FROM plan_entries WHERE id = ? AND household_id = ?").get(id, req.household);
+      if (!current) throw new HttpError(404, "That meal was not found.");
+      // A meal moved to another day counts against that day like a new one.
+      if (current.date !== entry.date) requireRoomOn(req.household, entry.date);
+      return db
+        .prepare(
+          `UPDATE plan_entries SET date = ?, slot = ?, recipe_id = ?, title = ?, note = ?, role = ?, have = ? WHERE id = ? AND household_id = ? RETURNING ${ENTRY_COLUMNS}`,
+        )
+        .get(entry.date, entry.slot, entry.recipe_id, entry.title, entry.note, entry.role, entry.have ? 1 : 0, id, req.household);
+    });
     res.json({ entry: entryOut(updated) });
   });
 
@@ -460,14 +475,7 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
 
   // The names typed for meals before, newest first, so they can be offered again.
   api.get("/plan/titles", (req, res) => {
-    const titles = db
-      .prepare(
-        `SELECT title, role FROM (
-           SELECT id, title, role FROM plan_entries WHERE household_id = ? AND recipe_id IS NULL
-           ORDER BY id DESC LIMIT ${LIMITS.titlesLookedBack}
-         ) GROUP BY lower(title), role ORDER BY max(id) DESC LIMIT 200`,
-      )
-      .all(req.household);
+    const titles = db.prepare(TITLES_SQL).all(req.household);
     res.json({ titles });
   });
 
