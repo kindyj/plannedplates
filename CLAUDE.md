@@ -35,6 +35,16 @@ Weekly meal planner for phones: a week's plan, a recipe library, a grocery list 
 - **Every server a test starts listens on `127.0.0.1`.** With no host it is reachable from the local network and opens a Windows firewall prompt.
 - **Limits are `LIMITS` in `server/app.js`,** the same for everyone.
 
+## Risks and edge cases stay off the board and out of this repository
+
+This repository is public, and so are its issues, pull requests, review comments and commit messages.
+
+- **Known risks and edge cases live in a private register:** `risk-register.md` in the private repository `kindyj/plannedplates-private`, checked out beside this one at `../plannedplates-private`. Read it before reviewing a pull request or filing anything about security, abuse or an edge case. A risk listed there is not a finding unless the change makes it worse.
+- **Never describe a weakness that is not yet fixed anywhere public:** not in an issue, a pull request body, a review comment, a commit message or a doc. That covers how a limit can be got round, what an attacker would send, and which protection is missing. Write it in the register instead.
+- **A newly found risk or edge case becomes a register row, not an issue.** It becomes a board issue only when the owner says it is to be worked on, or when it is an ordinary bug whose description helps nobody misuse the site. An issue that tracks a fix for a register row has a neutral title ("Harden the sign-in throttle") and a body that says what to build, not how the gap is used.
+- **A review comment on a pull request carries the verdict and the findings that are safe to publish.** A reviewer returns security findings to the session that launched it, which records them in the register. Brief every reviewer with this rule.
+- **If the register is not on the machine, stop and say so** rather than reviewing or filing without it.
+
 ## Expo
 
 - **Before using an Expo or Expo Router API, read the docs for the installed SDK** (`expo` major version in `client/package.json`; docs index at https://docs.expo.dev/llms.txt). Expo renames and removes APIs every release, so remembered usage is often wrong.
