@@ -146,14 +146,17 @@ export function openDb(path, journalMode = "WAL") {
 // Columns added after the first version. CREATE TABLE IF NOT EXISTS leaves an
 // existing table as it is, so each of these is added to it here, once. A new
 // column goes in this list, not in SCHEMA.
-// Indexes on added columns, made after the columns are.
-const ADDED_INDEXES = "CREATE INDEX IF NOT EXISTS ai_calls_user_day ON ai_calls(user_id, utc_day);";
-
 const ADDED_COLUMNS = [
   // Who made a counted Claude call, so that a person's calls for the day are
-  // theirs whichever household they are in. Empty for calls made before this.
-  // When it is added every household has one member, who made its calls.
-  ["ai_calls", "user_id", "INTEGER", "UPDATE ai_calls SET user_id = (SELECT min(id) FROM users WHERE users.household_id = ai_calls.household_id)"],
+  // theirs whichever household they are in. Empty once that person's account
+  // is deleted. The fourth entry fills the column for the rows already there,
+  // once, when it is added: every household then has one member, who made its calls.
+  [
+    "ai_calls",
+    "user_id",
+    "INTEGER",
+    "UPDATE ai_calls SET user_id = (SELECT min(id) FROM users WHERE users.household_id = ai_calls.household_id) WHERE user_id IS NULL",
+  ],
   // When the person joined the household they are in, in milliseconds; 0 for
   // the household they began with. The earliest member is the one who may
   // remove others.
@@ -169,6 +172,11 @@ const ADDED_COLUMNS = [
   // 1 keeps the meal on the plan and off the grocery list.
   ["plan_entries", "have", "INTEGER NOT NULL DEFAULT 0"],
 ];
+
+// Indexes on added columns, made after the columns are. An index on a column
+// from this list goes here, not in SCHEMA, which runs before the column exists.
+const ADDED_INDEXES = "CREATE INDEX IF NOT EXISTS ai_calls_user_day ON ai_calls(user_id, utc_day);";
+
 
 function addColumn(db, table, column, definition, fill) {
   const present = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);

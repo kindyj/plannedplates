@@ -29,12 +29,13 @@ Weekly meal planner for phones: a week's plan, a recipe library, a grocery list 
 - **Every query on a household's data filters by `req.household`.** Keep the test "one household cannot read or change another's recipes and plan" passing, and extend it for a new table.
 - **A new table that holds a household's data follows `households` or `users` by `ON DELETE CASCADE`.** A test fails otherwise. Deleting an account must take everything with it (Apple requires in-app account deletion).
 - **A person is in exactly one household, and several people can share one.** Someone joins by accepting an invitation emailed to their address, and what they had before is left behind. Leaving or being removed puts them in a new household of their own. The member who has been in a household longest is the one who may remove others.
+- **A household is deleted in one place, `dissolveIfEmpty` in `server/app.js`,** when its last member leaves it or deletes their account. A person changes household only through `rehome`. What is counted per person by the day (Claude calls, invitations sent) must survive both.
 - **Sign-in is a bearer token, never a cookie.** The iPhone app and the website use the same routes. Only the token's hash is stored.
 - **A day is the device's local date,** sent as `YYYY-MM-DD`. The server never decides what day it is for a plan; the one exception is the daily cap on suggestions, counted by UTC day.
 - **Suggestions start from what the person has on hand and return only the meals it can make,** however few, with no day or meal of the day; nothing is planned until the person places one. A suggested meal is planned as already had, and what it still needs goes on the week's list as added items.
 - **A price or a food-or-household mark the person set is never replaced by an estimate.** Both are remembered per household in `item_facts`.
 - **A Claude call goes through `server/suggest.js`, is counted in `ai_calls` before it is made, and needs a confirmed email.** Open sign-up means anyone can spend the API key.
-- **A column added to a table that already exists goes in `ADDED_COLUMNS` in `server/db.js`,** not in `SCHEMA`. `CREATE TABLE IF NOT EXISTS` leaves the live database's table as it is, so a column written only into `SCHEMA` exists in tests and is missing on the host.
+- **A column added to a table that already exists goes in `ADDED_COLUMNS` in `server/db.js`,** not in `SCHEMA`, and an index on such a column in `ADDED_INDEXES`. `CREATE TABLE IF NOT EXISTS` leaves the live database's table as it is, so a column written only into `SCHEMA` exists in tests and is missing on the host.
 - **A transaction is one synchronous call** (`transaction()` in `server/db.js`), never held open across an `await`.
 - **Every server a test starts listens on `127.0.0.1`.** With no host it is reachable from the local network and opens a Windows firewall prompt.
 - **Limits are `LIMITS` in `server/app.js`,** the same for everyone.

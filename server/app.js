@@ -327,8 +327,13 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     if (!(await verifyPassword(body.password, req.user.password_hash))) throw new HttpError(401, "Wrong password.");
     transaction(db, () => {
       // Read now: the person may have changed household while the password was checked.
-      const gone = db.prepare("DELETE FROM users WHERE id = ? RETURNING household_id").get(req.user.id);
+      // Only while the session that asked still stands: the account may have gone while the password was checked.
+      const gone = db
+        .prepare("DELETE FROM users WHERE id = ? AND EXISTS (SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = users.id) RETURNING household_id")
+        .get(req.user.id, req.sessionHash);
       if (!gone) return;
+      // Invitations sent to this address are over, and no longer hold it. The rows stay for their senders' count of the day.
+      db.prepare("UPDATE invitations SET email = '', closed = 1 WHERE email = ?").run(req.user.email);
       // Calls stay counted for the household, and belong to nobody: a later account may be given this id.
       db.prepare("UPDATE ai_calls SET user_id = NULL WHERE user_id = ?").run(req.user.id);
       // A household's recipes and plans go with its last member.
@@ -719,6 +724,14 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   const openInvitations = (household) =>
     db.prepare("SELECT id, email, expires_at FROM invitations WHERE household_id = ? AND closed = 0 AND expires_at > ? ORDER BY id").all(household, now());
 
+  // An invitation holds someone's address, which is kept no longer than it is
+  // needed: once it is answered, withdrawn or out of date, and a day old, so
+  // that it has been counted for the day it was sent.
+  function forgetOldInvitations() {
+    db.prepare("DELETE FROM invitations WHERE created_at <= ? AND (closed = 1 OR expires_at <= ?)").run(now() - DAY_MS, now());
+  }
+  forgetOldInvitations();
+
   function invitationFor(token) {
     const row = db
       .prepare("SELECT * FROM invitations WHERE token_hash = ? AND closed = 0 AND expires_at > ?")
@@ -758,6 +771,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   }
 
   api.get("/household", (req, res) => {
+    forgetOldInvitations();
     const members = membersOf(req.household);
     res.json({
       members: members.map((member, i) => ({ id: member.id, email: member.email, first: i === 0, me: member.id === req.user.id })),
@@ -778,7 +792,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       if (members.length + openInvitations(req.household).length >= LIMITS.members) {
         throw new HttpError(400, `A household is shared by at most ${LIMITS.members} people.`);
       }
-      db.prepare("DELETE FROM invitations WHERE invited_by = ? AND created_at <= ? AND (closed = 1 OR expires_at <= ?)").run(req.user.id, now() - DAY_MS, now());
+      forgetOldInvitations();
       const recent = db.prepare("SELECT count(*) AS n FROM invitations WHERE invited_by = ? AND created_at > ?").get(req.user.id, now() - DAY_MS).n;
       if (recent >= LIMITS.invitationsPerDay) throw new HttpError(429, `You can send ${LIMITS.invitationsPerDay} invitations a day. Try again tomorrow.`);
       // Counted last, so that an invitation refused above uses up nobody's emails.
