@@ -88,6 +88,26 @@ CREATE TABLE IF NOT EXISTS ai_calls (
   output_tokens INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ai_calls_household_day ON ai_calls(household_id, utc_day);
+
+-- What a household knows about an item it buys: a price and whether it is
+-- food. Each is an estimate until the person sets it.
+CREATE TABLE IF NOT EXISTS item_facts (
+  household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  price REAL,
+  price_by TEXT NOT NULL DEFAULT 'estimate' CHECK (price_by IN ('estimate', 'person')),
+  kind TEXT CHECK (kind IN ('food', 'household')),
+  kind_by TEXT NOT NULL DEFAULT 'estimate' CHECK (kind_by IN ('estimate', 'person')),
+  PRIMARY KEY (household_id, name)
+);
+
+-- The items of a week's list that the person has already put in an order.
+CREATE TABLE IF NOT EXISTS grocery_ordered (
+  household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  week_start TEXT NOT NULL,
+  key TEXT NOT NULL,
+  PRIMARY KEY (household_id, week_start, key)
+);
 `;
 
 // WAL needs shared memory, which a network disk cannot give (Azure App
@@ -110,6 +130,10 @@ export function openDb(path, journalMode = "WAL") {
 // existing table as it is, so each of these is added to it here, once. A new
 // column goes in this list, not in SCHEMA.
 const ADDED_COLUMNS = [
+  // The order total from which the household's store delivers free.
+  ["households", "order_minimum", "REAL NOT NULL DEFAULT 35 CHECK (order_minimum BETWEEN 1 AND 1000)"],
+  // What a counted Claude call was for; each use has its own daily cap.
+  ["ai_calls", "purpose", "TEXT NOT NULL DEFAULT 'suggest' CHECK (purpose IN ('suggest', 'price'))"],
   // The day a household's week starts on, numbered as JavaScript does: 0 is Sunday.
   ["households", "week_starts_on", "INTEGER NOT NULL DEFAULT 1 CHECK (week_starts_on BETWEEN 0 AND 6)"],
   // A side is planned beside a main dish in the same slot.

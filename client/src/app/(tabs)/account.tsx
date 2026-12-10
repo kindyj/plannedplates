@@ -7,7 +7,8 @@ import { WEEKDAY_NAMES } from '@/lib/dates';
 import { useSession } from '@/lib/session';
 
 export default function AccountScreen() {
-  const { user, signOut, weekStartsOn, setWeekStartsOn } = useSession();
+  const { user, signOut, refresh, weekStartsOn, setWeekStartsOn } = useSession();
+  const [minimum, setMinimum] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -30,6 +31,22 @@ export default function AccountScreen() {
     setProblem(null);
     try {
       await setWeekStartsOn(day);
+    } catch (err) {
+      setProblem((err as Error).message);
+    }
+  }
+
+  // The delivery minimum as typed, or the saved one until the person types.
+  const minimumText = minimum ?? String(user.order_minimum);
+  const minimumValue = Number(minimumText);
+  const minimumValid = Number.isFinite(minimumValue) && minimumValue >= 1 && minimumValue <= 1000;
+
+  async function saveMinimum() {
+    setProblem(null);
+    try {
+      await api('PUT', '/household', { order_minimum: minimumValue });
+      await refresh();
+      setMinimum(null);
     } catch (err) {
       setProblem((err as Error).message);
     }
@@ -70,6 +87,16 @@ export default function AccountScreen() {
           {WEEKDAY_NAMES.map((name, day) => (
             <Chip key={name} title={name.slice(0, 3)} selected={weekStartsOn === day} onPress={() => startWeekOn(day)} />
           ))}
+        </View>
+      </Card>
+      <Card>
+        <Label>Free delivery from</Label>
+        <Body muted>Orders on the Groceries tab are built to reach this amount.</Body>
+        <View style={ui.row}>
+          <View style={ui.grow}>
+            <Field label="Dollars" value={minimumText} onChangeText={setMinimum} keyboardType="decimal-pad" maxLength={7} />
+          </View>
+          <Button title="Save" kind="quiet" disabled={!minimumValid || minimumValue === user.order_minimum} onPress={saveMinimum} />
         </View>
       </Card>
       <Button title="Sign out" kind="quiet" onPress={signOut} />

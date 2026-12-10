@@ -11,7 +11,7 @@ export type Slot = (typeof SLOTS)[number];
 export const SECTIONS = ['produce', 'meat', 'dairy', 'bakery', 'pantry', 'frozen', 'other'] as const;
 
 // week_starts_on is numbered as JavaScript numbers weekdays: 0 is Sunday.
-export type User = { id: number; email: string; email_verified: boolean; week_starts_on: number };
+export type User = { id: number; email: string; email_verified: boolean; week_starts_on: number; order_minimum: number };
 export type Ingredient = { quantity: number | null; unit: string; name: string; section?: string };
 export type RecipeSummary = { id: number; title: string; servings: number | null; favorite: boolean };
 export type Recipe = RecipeSummary & { steps: string; notes: string; ingredients: Ingredient[] };
@@ -31,6 +31,15 @@ export type Entry = {
 export type PastTitle = { title: string; role: Role };
 export type GroceryItem = Ingredient & { key: string; section: string; checked: boolean; recipes: string[] };
 export type GroceryExtra = { id: number; name: string; checked: boolean };
+// A line of the week's list as it is ordered. price_set means the person gave the price.
+export type OrderItem = { key: string; name: string; label: string; day: string | null; price: number | null; price_set: boolean; kind: 'food' | 'household' };
+export type Orders = {
+  minimum: number;
+  // How many lines have no price or kind yet.
+  unknown: number;
+  orders: { days: string[]; items: OrderItem[]; total: number; short: boolean }[];
+  ordered: OrderItem[];
+};
 // A meal that can be made from what is on hand. It has no day or meal of the
 // day until the person places it.
 export type Idea = {

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { createApp } from "./app.js";
 import { openDb } from "./db.js";
 import { createMailer } from "./mail.js";
-import { createSuggester } from "./suggest.js";
+import { createPricer, createSuggester } from "./suggest.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const env = process.env;
@@ -50,14 +50,27 @@ const fakeSuggest = async ({ onHand, most }) => ({
   usage: { input_tokens: 0, output_tokens: 0 },
 });
 
+// Canned prices: every item costs $6, and anything with "paper", "soap" or "water" in its name is a household item.
+const fakePrice = async ({ items }) => ({
+  items: items.map((label) => ({ price: 6, kind: /paper|soap|water/i.test(label) ? "household" : "food" })),
+  usage: { input_tokens: 0, output_tokens: 0 },
+});
+
 let suggest = null;
-if (env.FAKE_AI === "1") suggest = fakeSuggest;
-else if (env.ANTHROPIC_API_KEY) suggest = createSuggester();
+let price = null;
+if (env.FAKE_AI === "1") {
+  suggest = fakeSuggest;
+  price = fakePrice;
+} else if (env.ANTHROPIC_API_KEY) {
+  suggest = createSuggester();
+  price = createPricer();
+}
 
 const app = createApp({
   db,
   mailer,
   suggest,
+  price,
   publicUrl,
   webDir: join(root, "client", "dist"),
   corsOrigin: env.CORS_ORIGIN,
