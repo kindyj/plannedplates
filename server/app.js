@@ -692,6 +692,8 @@ export function createApp({ db, mailer, suggest, publicUrl, webDir, corsOrigin, 
   if (webDir && existsSync(join(webDir, "index.html"))) {
     app.use(express.static(webDir, { maxAge: "1h", index: false }));
     app.get("/{*path}", (req, res) => {
+      // A file that is not there is missing, not a screen of the app.
+      if (/\.[a-z0-9]{2,5}$/i.test(req.path)) return res.status(404).type("text").send("Not found.");
       res.set("Cache-Control", "no-cache");
       res.sendFile(join(webDir, "index.html"));
     });
