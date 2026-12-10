@@ -20,6 +20,8 @@ let clock = Date.parse("2026-12-09T12:00:00Z");
 const sent = [];
 const suggestCalls = [];
 const priceCalls = [];
+// Set by a test to do something while a price estimate is awaited.
+let whilePricing = null;
 
 before(async () => {
   db = openDb(":memory:");
@@ -45,6 +47,7 @@ before(async () => {
     // Every item costs $10, except that "soap" and "water" are household items at $4.
     price: async ({ items }) => {
       priceCalls.push(items);
+      await whilePricing?.();
       return {
         items: items.map((label) => (/soap|water/.test(label) ? { price: 4, kind: "household" } : { price: 10, kind: "food" })),
         usage: { input_tokens: 5, output_tokens: 6 },
@@ -987,9 +990,9 @@ test("invitations have limits, expire, and belong to one household", async () =>
 
   // A day's invitations are limited, withdrawn ones included.
   for (let n = 1; n < LIMITS.invitationsPerDay; n++) {
-    const made = await invite(ann, `guest${n}@example.com`);
-    assert.equal(made.status, 201);
-    await call("DELETE", `/household/invitations/${made.body.invitations.at(-1).id}`, { token: ann.token });
+    assert.equal((await invite(ann, `guest${n}@example.com`)).status, 201);
+    const open = (await call("GET", "/household", { token: ann.token })).body.invitations;
+    await call("DELETE", `/household/invitations/${open.at(-1).id}`, { token: ann.token });
   }
   assert.equal((await invite(ann, "onemore@example.com")).status, 429);
 
@@ -1009,7 +1012,7 @@ test("invitations have limits, expire, and belong to one household", async () =>
 
 test("what is counted by the day follows a person from household to household", async () => {
   clock += 16 * 60_000;
-  const [ann, ben, cat] = [await signUp(), await signUp(), await signUp()];
+  let [ann, ben, cat] = [await signUp(), await signUp(), await signUp()];
   for (const person of [ann, ben, cat]) await verify(person);
   const invite = (from, to) => call("POST", "/household/invitations", { token: from.token, body: { email: to.email ?? to } });
   const accept = (person) =>
@@ -1049,6 +1052,15 @@ test("what is counted by the day follows a person from household to household", 
   await call("POST", "/household/leave", { token: ben.token });
   await call("POST", "/plan", { token: ben.token, body: { date: "2026-12-07", slot: "dinner", title: "Perch" } });
   assert.equal((await call("POST", "/weeks/2026-12-07/orders/estimate", { token: ben.token })).status, 429);
+
+  // Ann deletes her account. Ben passed through her household, and his calls are still his.
+  assert.equal((await call("DELETE", "/account", { token: ann.token, body: { password: PASSWORD } })).status, 200);
+  assert.equal((await suggest(ben)).status, 429);
+  assert.equal(benCalls().n, LIMITS.aiCallsPerDay + LIMITS.priceCallsPerDay);
+  ann = await signUp();
+  await verify(ann);
+  // The new account starts its own day, whatever id it was given.
+  assert.equal((await suggest(ann)).status, 200);
 
   // Cat sends the day's invitations, then joins Ben and leaves: none are left to send.
   for (let n = 0; n < LIMITS.invitationsPerDay; n++) assert.equal((await invite(cat, `friend${n}@example.com`)).status, 201);
@@ -1104,4 +1116,38 @@ test("the one who may remove is whoever has been in the household longest, and a
   const fill = db.prepare("INSERT INTO users (household_id, email, password_hash) SELECT household_id, ?, 'x' FROM users WHERE email = ?");
   for (let n = 0; n < LIMITS.members - 2; n++) fill.run(`lodger${n}@example.com`, cat.email);
   assert.equal((await accept(dan)).status, 400);
+});
+
+test("a household changed while a request waits is handled", async () => {
+  clock += 16 * 60_000;
+  const [ann, ben] = [await signUp(), await signUp()];
+  await verify(ann);
+  await verify(ben);
+  const invite = () => call("POST", "/household/invitations", { token: ann.token, body: { email: ben.email } });
+  const accept = () =>
+    call("POST", "/invitations/accept", { token: ben.token, body: { token: linkToken(sent.findLast((mail) => mail.to === ben.email && mail.subject.includes("invitation"))) } });
+  const empty = () => db.prepare("SELECT count(*) AS n FROM households WHERE NOT EXISTS (SELECT 1 FROM users WHERE household_id = households.id)").get().n;
+
+  // Ben joins Ann while his price estimate is on its way: the answer belongs to a household that is gone.
+  await call("POST", "/plan", { token: ben.token, body: { date: "2026-12-07", slot: "dinner", title: "Halibut" } });
+  await invite();
+  whilePricing = async () => {
+    whilePricing = null;
+    assert.equal((await accept()).status, 200);
+  };
+  const estimate = await call("POST", "/weeks/2026-12-07/orders/estimate", { token: ben.token });
+  assert.deepEqual([estimate.status, estimate.body.estimated], [200, 0]);
+
+  // Ann leaves while her own account deletion is checking her password: the household she
+  // went to is the one that goes with her, and Ben keeps the one they shared.
+  assert.equal((await call("POST", "/weeks/2026-12-07/suggest", { token: ann.token, body: { on_hand: "rice" } })).status, 200);
+  const [deleted, left] = await Promise.all([
+    call("DELETE", "/account", { token: ann.token, body: { password: PASSWORD } }),
+    call("POST", "/household/leave", { token: ann.token }),
+  ]);
+  assert.deepEqual([deleted.status, left.status], [200, 200]);
+  assert.equal((await call("GET", "/weeks/2026-12-07", { token: ben.token })).body.entries.length, 0);
+  // Her call still counts for the household, and belongs to no account.
+  assert.equal(db.prepare("SELECT count(*) AS n FROM ai_calls WHERE user_id IS NOT NULL AND user_id NOT IN (SELECT id FROM users)").get().n, 0);
+  assert.equal(empty(), 0);
 });

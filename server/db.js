@@ -138,7 +138,7 @@ export function openDb(path, journalMode = "WAL") {
   db.exec("PRAGMA busy_timeout = 5000");
   if (path !== ":memory:") db.exec(`PRAGMA journal_mode = ${journalMode}`);
   db.exec(SCHEMA);
-  for (const [table, column, definition] of ADDED_COLUMNS) addColumn(db, table, column, definition);
+  for (const [table, column, definition, fill] of ADDED_COLUMNS) addColumn(db, table, column, definition, fill);
   db.exec(ADDED_INDEXES);
   return db;
 }
@@ -152,7 +152,8 @@ const ADDED_INDEXES = "CREATE INDEX IF NOT EXISTS ai_calls_user_day ON ai_calls(
 const ADDED_COLUMNS = [
   // Who made a counted Claude call, so that a person's calls for the day are
   // theirs whichever household they are in. Empty for calls made before this.
-  ["ai_calls", "user_id", "INTEGER"],
+  // When it is added every household has one member, who made its calls.
+  ["ai_calls", "user_id", "INTEGER", "UPDATE ai_calls SET user_id = (SELECT min(id) FROM users WHERE users.household_id = ai_calls.household_id)"],
   // When the person joined the household they are in, in milliseconds; 0 for
   // the household they began with. The earliest member is the one who may
   // remove others.
@@ -169,11 +170,13 @@ const ADDED_COLUMNS = [
   ["plan_entries", "have", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
-function addColumn(db, table, column, definition) {
+function addColumn(db, table, column, definition, fill) {
   const present = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
   if (present) return;
   try {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    // Fills the new column for the rows already there, once.
+    if (fill) db.exec(fill);
   } catch (err) {
     // Another process opening the same database added it between the check
     // and here: that is the outcome wanted.

@@ -329,11 +329,10 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       // Read now: the person may have changed household while the password was checked.
       const gone = db.prepare("DELETE FROM users WHERE id = ? RETURNING household_id").get(req.user.id);
       if (!gone) return;
+      // Calls stay counted for the household, and belong to nobody: a later account may be given this id.
+      db.prepare("UPDATE ai_calls SET user_id = NULL WHERE user_id = ?").run(req.user.id);
       // A household's recipes and plans go with its last member.
-      db.prepare("DELETE FROM households WHERE id = ? AND NOT EXISTS (SELECT 1 FROM users WHERE household_id = ?)").run(
-        gone.household_id,
-        gone.household_id,
-      );
+      dissolveIfEmpty(gone.household_id);
     });
     res.json({ ok: true });
   });
@@ -728,18 +727,25 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     return row;
   }
 
+  // Must run inside a transaction. Deletes a household if nobody is in it. Its
+  // Claude calls of today stay counted: each goes to the household the person
+  // who made it is in now.
+  function dissolveIfEmpty(household) {
+    if (db.prepare("SELECT 1 FROM users WHERE household_id = ?").get(household)) return;
+    db.prepare(
+      "UPDATE ai_calls SET household_id = (SELECT household_id FROM users WHERE users.id = ai_calls.user_id) WHERE household_id = ? AND utc_day = ? AND user_id IN (SELECT id FROM users)",
+    ).run(household, utcDayNow());
+    db.prepare("DELETE FROM households WHERE id = ?").run(household);
+  }
+
   // Must run inside a transaction. Moves a person to another household. The
   // invitations they sent, now closed, stay theirs, so the day's count of them
-  // does. A household left with nobody in it is deleted; its Claude calls of
-  // today are kept, in the household its last member goes to.
+  // does.
   function rehome(user, household, joinedAt) {
     const old = user.household_id;
     db.prepare("UPDATE invitations SET closed = 1, household_id = ? WHERE invited_by = ?").run(household, user.id);
     db.prepare("UPDATE users SET household_id = ?, joined_at = ? WHERE id = ?").run(household, joinedAt, user.id);
-    if (!db.prepare("SELECT 1 FROM users WHERE household_id = ?").get(old)) {
-      db.prepare("UPDATE ai_calls SET household_id = ? WHERE household_id = ? AND utc_day = ?").run(household, old, utcDayNow());
-      db.prepare("DELETE FROM households WHERE id = ?").run(old);
-    }
+    dissolveIfEmpty(old);
   }
 
   // Must run inside a transaction. Puts the person in a household of their
@@ -797,7 +803,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       db.prepare("UPDATE invitations SET closed = 1 WHERE token_hash = ?").run(hashToken(token));
       throw new HttpError(502, "The invitation could not be sent. Try again.");
     }
-    res.status(201).json({ invitations: openInvitations(req.household) });
+    res.status(201).json({ ok: true });
   });
 
   api.delete("/household/invitations/:id", (req, res) => {
