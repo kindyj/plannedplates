@@ -90,9 +90,11 @@ function Answer({ token }: { token: string }) {
         <Body>After you join, you both see and change the same plan and list.</Body>
         {others > 0 ? (
           <Body muted>Your recipes, plans and lists now stay with the people you share them with, and you will no longer see them.</Body>
-        ) : have ? (
-          <Body muted>What you have now is not brought along: your {have}, with your grocery lists and remembered prices, will be deleted.</Body>
-        ) : null}
+        ) : (
+          <Body muted>
+            What you have now is not brought along: your {have ? `${have}, grocery lists` : 'grocery lists'} and remembered prices will be deleted.
+          </Body>
+        )}
       </Card>
       <Notice text={problem} danger />
       <Button title={`Join ${data.from}`} busy={busy} onPress={join} />

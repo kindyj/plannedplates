@@ -25,10 +25,16 @@ export default function GroceriesScreen() {
 
   // Someone else may be ticking the same list in the shop: while the list is
   // on screen it is read again every few seconds.
-  // Someone may have joined since this device last asked.
+  // Someone may have joined since this device last asked: when the tab is
+  // opened, and when the app comes back to the front.
   useFocusEffect(
     useCallback(() => {
-      refresh().catch(() => {});
+      const ask = () => refresh().catch(() => {});
+      ask();
+      const listener = AppState.addEventListener('change', (state) => {
+        if (state === 'active') ask();
+      });
+      return () => listener.remove();
     }, [refresh]),
   );
 

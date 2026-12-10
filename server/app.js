@@ -326,11 +326,13 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     const body = parse(z.object({ password: z.string().max(200) }), req.body);
     if (!(await verifyPassword(body.password, req.user.password_hash))) throw new HttpError(401, "Wrong password.");
     transaction(db, () => {
-      db.prepare("DELETE FROM users WHERE id = ?").run(req.user.id);
+      // Read now: the person may have changed household while the password was checked.
+      const gone = db.prepare("DELETE FROM users WHERE id = ? RETURNING household_id").get(req.user.id);
+      if (!gone) return;
       // A household's recipes and plans go with its last member.
       db.prepare("DELETE FROM households WHERE id = ? AND NOT EXISTS (SELECT 1 FROM users WHERE household_id = ?)").run(
-        req.household,
-        req.household,
+        gone.household_id,
+        gone.household_id,
       );
     });
     res.json({ ok: true });
@@ -726,18 +728,15 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     return row;
   }
 
-  // Must run inside a transaction. Moves a person to another household. What
-  // is counted by the day goes with them: today's Claude calls of the
-  // household they leave count in the one they arrive in, and the invitations
-  // they sent, now closed, stay theirs.
+  // Must run inside a transaction. Moves a person to another household. The
+  // invitations they sent, now closed, stay theirs, so the day's count of them
+  // does. A household left with nobody in it is deleted; its Claude calls of
+  // today are kept, in the household its last member goes to.
   function rehome(user, household, joinedAt) {
     const old = user.household_id;
     db.prepare("UPDATE invitations SET closed = 1, household_id = ? WHERE invited_by = ?").run(household, user.id);
     db.prepare("UPDATE users SET household_id = ?, joined_at = ? WHERE id = ?").run(household, joinedAt, user.id);
-    if (db.prepare("SELECT 1 FROM users WHERE household_id = ?").get(old)) {
-      db.prepare("INSERT INTO ai_calls (household_id, utc_day, purpose) SELECT ?, utc_day, purpose FROM ai_calls WHERE household_id = ? AND utc_day = ?").run(household, old, utcDayNow());
-    } else {
-      // Nobody is left there: its calls move, and the rest goes with its last member.
+    if (!db.prepare("SELECT 1 FROM users WHERE household_id = ?").get(old)) {
       db.prepare("UPDATE ai_calls SET household_id = ? WHERE household_id = ? AND utc_day = ?").run(household, old, utcDayNow());
       db.prepare("DELETE FROM households WHERE id = ?").run(old);
     }
@@ -860,15 +859,20 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // ---- Claude calls ----
 
   // A call is counted before it is made, so calls made at the same moment
-  // cannot all slip under the cap. Each purpose has its own cap for the UTC day.
-  function countAiCall(household, purpose, cap, refusal) {
-    const utcDay = new Date(now()).toISOString().slice(0, 10);
+  // cannot all slip under the cap. Each purpose has its own cap for the UTC
+  // day, which holds for the household and for the person: someone who changes
+  // household has made the calls they made.
+  function countAiCall(user, purpose, cap, refusal) {
+    const utcDay = utcDayNow();
     return transaction(db, () => {
-      const used = db
+      const byHousehold = db
         .prepare("SELECT count(*) AS n FROM ai_calls WHERE household_id = ? AND utc_day = ? AND purpose = ?")
-        .get(household, utcDay, purpose).n;
-      if (used >= cap) throw new HttpError(429, refusal);
-      return db.prepare("INSERT INTO ai_calls (household_id, utc_day, purpose) VALUES (?, ?, ?) RETURNING id").get(household, utcDay, purpose);
+        .get(user.household_id, utcDay, purpose).n;
+      const byPerson = db.prepare("SELECT count(*) AS n FROM ai_calls WHERE user_id = ? AND utc_day = ? AND purpose = ?").get(user.id, utcDay, purpose).n;
+      if (Math.max(byHousehold, byPerson) >= cap) throw new HttpError(429, refusal);
+      return db
+        .prepare("INSERT INTO ai_calls (household_id, user_id, utc_day, purpose) VALUES (?, ?, ?, ?) RETURNING id")
+        .get(user.household_id, user.id, utcDay, purpose);
     });
   }
 
@@ -882,7 +886,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     if (!suggest) throw new HttpError(503, "Meal suggestions are not set up on this server.");
     if (!req.user.email_verified_at) throw new HttpError(403, "Confirm your email address to use meal suggestions.");
 
-    const call = countAiCall(req.household, "suggest", LIMITS.aiCallsPerDay, `You have used today's ${LIMITS.aiCallsPerDay} meal suggestions. More tomorrow.`);
+    const call = countAiCall(req.user, "suggest", LIMITS.aiCallsPerDay, `You have used today's ${LIMITS.aiCallsPerDay} meal suggestions. More tomorrow.`);
 
     const planned = entriesBetween(req.household, start, addDays(start, 6));
     const favorites = db
@@ -1070,14 +1074,17 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     const asked = [...unknown].slice(0, LIMITS.itemsPerPriceCall);
     if (asked.length === 0) return res.json({ estimated: 0 });
 
-    const call = countAiCall(req.household, "price", LIMITS.priceCallsPerDay, `You have used today's ${LIMITS.priceCallsPerDay} price estimates. More tomorrow.`);
+    const call = countAiCall(req.user, "price", LIMITS.priceCallsPerDay, `You have used today's ${LIMITS.priceCallsPerDay} price estimates. More tomorrow.`);
     try {
       const { items, usage } = await price({ items: asked.map(([, label]) => label) });
       recordUsage(call, usage);
       // Saved as far as the household's limit allows; the rest stay unknown.
-      const saved = transaction(db, () =>
-        asked.filter(([name], i) => items[i] && saveFact(req.household, name, { price: items[i].price, kind: items[i].kind, by: "estimate" })),
-      );
+      const saved = transaction(db, () => {
+        // The answer is for the household that asked; the person may have left it while waiting.
+        const still = db.prepare("SELECT 1 FROM users WHERE id = ? AND household_id = ?").get(req.user.id, req.household);
+        if (!still) return [];
+        return asked.filter(([name], i) => items[i] && saveFact(req.household, name, { price: items[i].price, kind: items[i].kind, by: "estimate" }));
+      });
       res.json({ estimated: saved.length });
     } catch (err) {
       if (err instanceof AiError) throw new HttpError(502, err.message);

@@ -139,13 +139,20 @@ export function openDb(path, journalMode = "WAL") {
   if (path !== ":memory:") db.exec(`PRAGMA journal_mode = ${journalMode}`);
   db.exec(SCHEMA);
   for (const [table, column, definition] of ADDED_COLUMNS) addColumn(db, table, column, definition);
+  db.exec(ADDED_INDEXES);
   return db;
 }
 
 // Columns added after the first version. CREATE TABLE IF NOT EXISTS leaves an
 // existing table as it is, so each of these is added to it here, once. A new
 // column goes in this list, not in SCHEMA.
+// Indexes on added columns, made after the columns are.
+const ADDED_INDEXES = "CREATE INDEX IF NOT EXISTS ai_calls_user_day ON ai_calls(user_id, utc_day);";
+
 const ADDED_COLUMNS = [
+  // Who made a counted Claude call, so that a person's calls for the day are
+  // theirs whichever household they are in. Empty for calls made before this.
+  ["ai_calls", "user_id", "INTEGER"],
   // When the person joined the household they are in, in milliseconds; 0 for
   // the household they began with. The earliest member is the one who may
   // remove others.
