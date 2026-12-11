@@ -473,6 +473,26 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     );
   }
 
+  // Must run inside a transaction, and before the meal is deleted when it is.
+  // A placed suggestion lets go of the items to buy it added: those not ticked
+  // off or put in an order leave the list, and the rest stay as items added by hand.
+  // An item's mark as ordered is read with its week's marks, as the orders
+  // route reads them.
+  function releaseItems(household, entryId) {
+    const items = db.prepare("SELECT id, week_start FROM grocery_extras WHERE household_id = ? AND entry_id = ? AND checked = 0").all(household, entryId);
+    const marks = new Map();
+    const orderedIn = (week) => {
+      if (!marks.has(week)) {
+        const keys = db.prepare(`SELECT key FROM grocery_ordered WHERE household_id = ? AND ${NEAR_WEEK}`).all(household, week, week);
+        marks.set(week, new Set(keys.map((row) => row.key)));
+      }
+      return marks.get(week);
+    };
+    const remove = db.prepare("DELETE FROM grocery_extras WHERE id = ? AND household_id = ?");
+    for (const item of items) if (!orderedIn(item.week_start).has(`extra:${item.id}`)) remove.run(item.id, household);
+    db.prepare("UPDATE grocery_extras SET entry_id = NULL WHERE household_id = ? AND entry_id = ?").run(household, entryId);
+  }
+
   // An entry is either one of the household's recipes or a title typed in.
   function resolveEntry(req, body) {
     if (body.recipe_id != null) return { ...body, title: ownRecipe(req, body.recipe_id).title };
@@ -506,21 +526,38 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       if (!current) throw new HttpError(404, "That meal was not found.");
       // A meal moved to another day counts against that day like a new one.
       if (current.date !== entry.date) requireRoomOn(req.household, entry.date);
+      // A placed suggestion moved out of the week its items to buy are listed
+      // for is on its new week's list in full, as a copied meal is: what was
+      // on hand was judged for the week it was suggested in.
+      const elsewhere = db
+        .prepare(
+          "SELECT 1 FROM grocery_extras WHERE household_id = ? AND entry_id = ? AND ? NOT BETWEEN week_start AND date(week_start, '+6 days') LIMIT 1",
+        )
+        .get(req.household, id, entry.date);
+      const have = entry.have && !elsewhere;
+      if (!have) releaseItems(req.household, id);
       return db
         .prepare(
           `UPDATE plan_entries SET date = ?, slot = ?, recipe_id = ?, title = ?, note = ?, role = ?, have = ? WHERE id = ? AND household_id = ? RETURNING ${ENTRY_COLUMNS}`,
         )
-        .get(entry.date, entry.slot, entry.recipe_id, entry.title, entry.note, entry.role, entry.have ? 1 : 0, id, req.household);
+        .get(entry.date, entry.slot, entry.recipe_id, entry.title, entry.note, entry.role, have ? 1 : 0, id, req.household);
     });
     res.json({ entry: entryOut(updated) });
   });
 
   // Marks a meal as already had, or not, and changes nothing else about it.
+  // Once it is not, its recipe is on the list, so the items to buy a placed
+  // suggestion added for it go.
   api.put("/plan/:id/have", (req, res) => {
     const body = parse(z.object({ have: z.boolean() }), req.body);
-    const updated = db
-      .prepare(`UPDATE plan_entries SET have = ? WHERE id = ? AND household_id = ? RETURNING ${ENTRY_COLUMNS}`)
-      .get(body.have ? 1 : 0, Number(req.params.id), req.household);
+    const id = Number(req.params.id);
+    const updated = transaction(db, () => {
+      const updated = db
+        .prepare(`UPDATE plan_entries SET have = ? WHERE id = ? AND household_id = ? RETURNING ${ENTRY_COLUMNS}`)
+        .get(body.have ? 1 : 0, id, req.household);
+      if (updated && !body.have) releaseItems(req.household, id);
+      return updated;
+    });
     if (!updated) throw new HttpError(404, "That meal was not found.");
     res.json({ entry: entryOut(updated) });
   });
@@ -543,7 +580,11 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   });
 
   api.delete("/plan/:id", (req, res) => {
-    db.prepare("DELETE FROM plan_entries WHERE id = ? AND household_id = ?").run(Number(req.params.id), req.household);
+    const id = Number(req.params.id);
+    transaction(db, () => {
+      releaseItems(req.household, id);
+      db.prepare("DELETE FROM plan_entries WHERE id = ? AND household_id = ?").run(id, req.household);
+    });
     res.json({ ok: true });
   });
 
@@ -556,6 +597,8 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     const shift = daysBetween(body.from, start);
     transaction(db, () => {
       if (body.replace) {
+        const replaced = db.prepare("SELECT id FROM plan_entries WHERE household_id = ? AND date BETWEEN ? AND ?").all(req.household, start, addDays(start, 6));
+        for (const { id } of replaced) releaseItems(req.household, id);
         db.prepare("DELETE FROM plan_entries WHERE household_id = ? AND date BETWEEN ? AND ?").run(
           req.household,
           start,
@@ -572,7 +615,8 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // becomes a planned meal marked as already had, because it was suggested
   // from food on hand, and a new recipe unless it is one the household
   // already keeps; the ingredients that were not on hand go on the week's
-  // grocery list as added items.
+  // grocery list as added items, which name the meal they are for (see
+  // releaseItems).
   api.post("/plan/accept", (req, res) => {
     const place = { date, slot: z.enum(SLOTS) };
     const Accepted = z.object({
@@ -610,23 +654,26 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
         const have = new Set(meal.have);
         return { meal, kept, toBuy: ingredientsOf(kept.id).filter((row) => !have.has(row.name)) };
       });
-      const toBuy = placed.flatMap((one) => one.toBuy.map((row) => ingredientLabel(row).slice(0, 120)));
+      const buying = placed.reduce((n, one) => n + one.toBuy.length, 0);
       const extras = db
         .prepare(`SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`)
         .get(req.household, week, week).n;
-      if (extras + toBuy.length > LIMITS.extrasPerWeek) {
+      if (extras + buying > LIMITS.extrasPerWeek) {
         throw new HttpError(400, `A week's list holds at most ${LIMITS.extrasPerWeek} added items.`);
       }
-      const addExtra = db.prepare("INSERT INTO grocery_extras (household_id, week_start, name) VALUES (?, ?, ?)");
-      for (const name of toBuy) addExtra.run(req.household, week, name);
-      return placed.map(({ meal, kept }) => {
+      const addExtra = db.prepare("INSERT INTO grocery_extras (household_id, week_start, name, entry_id) VALUES (?, ?, ?, ?)");
+      return placed.map(({ meal, kept, toBuy }) => {
+        let entry;
         if (kept) {
-          return addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: kept.id, title: kept.title, note: "", have: true });
+          entry = addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: kept.id, title: kept.title, note: "", have: true });
+        } else {
+          const recipe = { title: meal.title, servings: meal.servings, steps: meal.steps.join("\n"), notes: "", favorite: false };
+          const rows = meal.ingredients.map((row) => ({ ...row, section: row.section ?? guessSection(row.name) }));
+          const recipeId = writeRecipe(req.household, recipe, rows);
+          entry = addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: recipeId, title: meal.title, note: "", have: true });
         }
-        const recipe = { title: meal.title, servings: meal.servings, steps: meal.steps.join("\n"), notes: "", favorite: false };
-        const rows = meal.ingredients.map((row) => ({ ...row, section: row.section ?? guessSection(row.name) }));
-        const recipeId = writeRecipe(req.household, recipe, rows);
-        return addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: recipeId, title: meal.title, note: "", have: true });
+        for (const row of toBuy) addExtra.run(req.household, week, ingredientLabel(row).slice(0, 120), entry.id);
+        return entry;
       });
     });
     res.status(201).json({ entries });

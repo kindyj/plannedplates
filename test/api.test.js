@@ -240,6 +240,16 @@ test("one household cannot read or change another's recipes and plan", async () 
   const meal = { date: "2026-12-09", slot: "dinner", recipe_id: recipe.id, have: [] };
   assert.equal((await call("POST", "/plan/accept", { token: other.token, body: { week: "2026-12-07", meals: [meal] } })).status, 404);
   assert.deepEqual((await call("GET", "/weeks/2026-12-07", { token: other.token })).body.entries, []);
+
+  // A placed suggestion's items to buy stay on its own household's list, whatever another does to the meal.
+  const soup = { date: "2026-12-10", slot: "dinner", title: "Secret soup", servings: 2, steps: [], ingredients: [{ quantity: 1, unit: "", name: "leek", on_hand: false }] };
+  const placed = (await call("POST", "/plan/accept", { token: owner.token, body: { week: "2026-12-07", meals: [soup] } })).body.entries[0];
+  assert.equal((await call("PUT", `/plan/${placed.id}/have`, { token: other.token, body: { have: false } })).status, 404);
+  assert.equal((await call("PUT", `/plan/${placed.id}`, { token: other.token, body: { date: "2026-12-20", slot: "dinner", title: "Mine" } })).status, 404);
+  await call("DELETE", `/plan/${placed.id}`, { token: other.token });
+  await call("POST", "/weeks/2026-12-07/copy", { token: other.token, body: { from: "2026-11-30", replace: true } });
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/grocery", { token: owner.token })).body.extras.map((e) => e.name), ["1 leek"]);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/grocery", { token: other.token })).body.extras, []);
 });
 
 test("a week holds typed meals and recipes, and a renamed recipe renames its planned meals", async () => {
@@ -420,6 +430,32 @@ test("a database from the first version gains the plan's new columns when it is 
   rmSync(dir, { recursive: true });
 });
 
+test("a database from before added items named their meal gains the link when it is opened", () => {
+  const dir = mkdtempSync(join(tmpdir(), "plates-"));
+  const path = join(dir, "old.db");
+  const old = new DatabaseSync(path);
+  old.exec(`CREATE TABLE households (id INTEGER PRIMARY KEY);
+    CREATE TABLE plan_entries (id INTEGER PRIMARY KEY, household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+      date TEXT NOT NULL, slot TEXT NOT NULL, recipe_id INTEGER, title TEXT NOT NULL, note TEXT NOT NULL DEFAULT '');
+    CREATE TABLE grocery_extras (id INTEGER PRIMARY KEY, household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+      week_start TEXT NOT NULL, name TEXT NOT NULL, checked INTEGER NOT NULL DEFAULT 0);
+    INSERT INTO households (id) VALUES (1);
+    INSERT INTO plan_entries (household_id, date, slot, title) VALUES (1, '2026-12-09', 'dinner', 'Old meal');
+    INSERT INTO grocery_extras (household_id, week_start, name) VALUES (1, '2026-12-07', 'Paper towels');`);
+  old.close();
+
+  openDb(path).close();
+  const opened = openDb(path);
+  assert.equal(opened.prepare("SELECT entry_id FROM grocery_extras").get().entry_id, null, "an item already there names no meal");
+  assert.deepEqual(opened.prepare("PRAGMA index_info(extras_entry)").all().map((c) => c.name), ["entry_id"]);
+  // A link to a meal is emptied when the meal is deleted.
+  opened.prepare("UPDATE grocery_extras SET entry_id = (SELECT id FROM plan_entries)").run();
+  opened.prepare("DELETE FROM plan_entries").run();
+  assert.equal(opened.prepare("SELECT entry_id FROM grocery_extras").get().entry_id, null);
+  opened.close();
+  rmSync(dir, { recursive: true });
+});
+
 test("suggestions come from what is on hand, need a confirmed email and stop at the daily cap", async () => {
   const person = await signUp();
   const { token } = person;
@@ -535,6 +571,100 @@ test("a saved recipe that uses what is on hand is suggested as it was saved, and
   } finally {
     suggestAnswer = null;
   }
+});
+
+// A suggested meal as the screen places it: lentils on hand, two of each other ingredient to buy.
+const suggested = (title, toBuy) => ({
+  title,
+  servings: 2,
+  steps: ["Cook."],
+  ingredients: [
+    { quantity: 1, unit: "cup", name: "lentils", section: "pantry", on_hand: true },
+    ...toBuy.map((name) => ({ quantity: 2, unit: "", name, section: "produce", on_hand: false })),
+  ],
+});
+async function placeSuggested(token, meal, date) {
+  const placed = await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [{ ...meal, date, slot: "dinner" }] } });
+  assert.equal(placed.status, 201);
+  return placed.body.entries[0];
+}
+
+test("deleting a placed suggestion takes its items to buy off the list, except what was ticked off or ordered", async () => {
+  const { token } = await signUp();
+  const extras = async () => (await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras;
+  const listed = async () => (await extras()).map((e) => [e.name, e.checked]);
+  await placeSuggested(token, suggested("Lentil soup", ["onions"]), "2026-12-08");
+  await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "Paper towels" } });
+  const tacos = await placeSuggested(token, suggested("Lentil tacos", ["limes", "cilantro", "tortillas"]), "2026-12-09");
+  const added = await extras();
+  const idOf = (name) => added.find((e) => e.name === `2 ${name}`).id;
+  const tick = (name, checked) => call("PUT", `/grocery/extras/${idOf(name)}`, { token, body: { checked } });
+  const order = (name, placed) => call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: [`extra:${idOf(name)}`], placed } });
+  await tick("cilantro", true);
+  await order("tortillas", true);
+
+  assert.equal((await call("DELETE", `/plan/${tacos.id}`, { token })).status, 200);
+  assert.deepEqual(await listed(), [["2 onions", false], ["Paper towels", false], ["2 cilantro", true], ["2 tortillas", false]]);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/orders", { token })).body.ordered.map((i) => i.name), ["2 tortillas"]);
+
+  // What was kept belongs to no meal from then on, not even one later given the same id.
+  await tick("cilantro", false);
+  await order("tortillas", false);
+  const next = await placeSuggested(token, suggested("Lentil wraps", ["avocados"]), "2026-12-09");
+  assert.equal(next.id, tacos.id, "the deleted meal's id is given to the next meal");
+  await call("DELETE", `/plan/${next.id}`, { token });
+  assert.deepEqual(await listed(), [["2 onions", false], ["Paper towels", false], ["2 cilantro", false], ["2 tortillas", false]]);
+
+  // Copying a week in place of this one deletes its meals, and their items go too.
+  await call("POST", "/weeks/2026-12-07/copy", { token, body: { from: "2026-11-30", replace: true } });
+  assert.deepEqual(await listed(), [["Paper towels", false], ["2 cilantro", false], ["2 tortillas", false]]);
+});
+
+test("turning off \"Have it\" on a placed suggestion lists its ingredients once, from its recipe", async () => {
+  const { token } = await signUp();
+  const list = async () => {
+    const { items, extras } = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body;
+    return { items: items.map((i) => `${i.quantity} ${i.name}`), extras: extras.map((e) => [e.name, e.checked]) };
+  };
+  const soup = await placeSuggested(token, suggested("Lentil soup", ["limes", "carrots"]), "2026-12-09");
+  assert.deepEqual(await list(), { items: [], extras: [["2 limes", false], ["2 carrots", false]] });
+  const carrots = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras[1];
+  await call("PUT", `/grocery/extras/${carrots.id}`, { token, body: { checked: true } });
+
+  const have = (value) => call("PUT", `/plan/${soup.id}/have`, { token, body: { have: value } });
+  assert.equal((await have(false)).status, 200);
+  // What was ticked off stays, ticked.
+  assert.deepEqual(await list(), { items: ["2 carrots", "2 limes", "1 lentils"], extras: [["2 carrots", true]] });
+  // Marked as had again, the meal needs nothing, and nothing it added comes back.
+  await have(true);
+  assert.deepEqual(await list(), { items: [], extras: [["2 carrots", true]] });
+  await have(false);
+  assert.deepEqual((await list()).extras, [["2 carrots", true]]);
+});
+
+test("a placed suggestion moved to another week leaves the old week's list and is on the new week's in full", async () => {
+  const { token } = await signUp();
+  const week = async (start) => {
+    const { items, extras } = (await call("GET", `/weeks/${start}/grocery`, { token })).body;
+    return { items: items.map((i) => i.name), extras: extras.map((e) => e.name) };
+  };
+  const soup = await placeSuggested(token, suggested("Lentil soup", ["limes"]), "2026-12-09");
+  const move = (date) => call("PUT", `/plan/${soup.id}`, { token, body: { date, slot: "dinner", recipe_id: soup.recipe_id, have: true } });
+
+  // Within its week it keeps them.
+  assert.equal((await move("2026-12-13")).body.entry.have, true);
+  assert.deepEqual(await week("2026-12-07"), { items: [], extras: ["2 limes"] });
+
+  // In another week, as for a copied meal, "Have it" no longer holds: the recipe is on that week's list.
+  const moved = (await move("2026-12-15")).body.entry;
+  assert.deepEqual([moved.date, moved.have], ["2026-12-15", false]);
+  assert.deepEqual(await week("2026-12-07"), { items: [], extras: [] });
+  assert.deepEqual(await week("2026-12-14"), { items: ["limes", "lentils"], extras: [] });
+
+  // An edit that turns "Have it" off, here by leaving it out, takes the items off as well.
+  const stew = await placeSuggested(token, suggested("Lentil stew", ["carrots"]), "2026-12-10");
+  await call("PUT", `/plan/${stew.id}`, { token, body: { date: "2026-12-10", slot: "dinner", recipe_id: stew.recipe_id } });
+  assert.deepEqual(await week("2026-12-07"), { items: ["carrots", "lentils"], extras: [] });
 });
 
 test("only a household's newest recipes are searched for what is on hand", async () => {

@@ -171,11 +171,19 @@ const ADDED_COLUMNS = [
   ["plan_entries", "role", "TEXT NOT NULL DEFAULT 'main' CHECK (role IN ('main', 'side'))"],
   // 1 keeps the meal on the plan and off the grocery list.
   ["plan_entries", "have", "INTEGER NOT NULL DEFAULT 0"],
+  // The planned meal an added item is on the list for, when placing a
+  // suggestion added it. Emptied when the meal is deleted, so a meal later
+  // given the same id does not take it over. A column added with REFERENCES
+  // must default to NULL.
+  ["grocery_extras", "entry_id", "INTEGER REFERENCES plan_entries(id) ON DELETE SET NULL"],
 ];
 
 // Indexes on added columns, made after the columns are. An index on a column
 // from this list goes here, not in SCHEMA, which runs before the column exists.
-const ADDED_INDEXES = "CREATE INDEX IF NOT EXISTS ai_calls_user_day ON ai_calls(user_id, utc_day);";
+// Deleting a meal looks up the items that name it, through extras_entry; items
+// added by hand name none and are left out of it.
+const ADDED_INDEXES = `CREATE INDEX IF NOT EXISTS ai_calls_user_day ON ai_calls(user_id, utc_day);
+CREATE INDEX IF NOT EXISTS extras_entry ON grocery_extras(entry_id) WHERE entry_id IS NOT NULL;`;
 
 
 function addColumn(db, table, column, definition, fill) {
