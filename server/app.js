@@ -1016,8 +1016,9 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   //
   // Food that does not keep (FRESH) is a line for each day it is needed, so it
   // can be ordered close to that day; everything else is bought once for the
-  // week, on the first day it is needed.
-  function orderLines(household, start) {
+  // week, on the first day it is needed. `placed` holds the keys already put
+  // in an order.
+  function orderLines(household, start, placed = new Set()) {
     const rows = weekRows(household, start);
     const list = weekList(household, start, rows);
     const checked = new Set(list.items.filter((item) => item.checked).map((item) => item.key));
@@ -1051,21 +1052,47 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     };
     const once = [
       ...perWeek.map((item) => line(item.key, item.key, item, item.day)),
-      ...list.extras.map((extra) => line(`extra:${extra.id}`, `extra:${extra.id}`, extra, null)),
+      ...list.extras.map((extra) => ({ ...line(`extra:${extra.id}`, `extra:${extra.id}`, extra, null), added: true })),
     ];
     // What is bought once for the week is bought with the first day any line of
-    // that name needs it, in whatever unit: flour by the cup on Monday and by
-    // the spoon on Saturday is one bag, in Monday's order. An added item
-    // belongs to no day, which puts the name in the first order.
+    // that name still to order needs it, in whatever unit: flour by the cup on
+    // Monday and by the spoon on Saturday is one bag, in Monday's order. A line
+    // ticked off as got or already put in an order does not decide the day. An
+    // added item belongs to no day, which puts the name in the first order.
+    const waiting = (item) => !item.checked && !placed.has(item.key);
     const firstDay = new Map();
-    for (const item of once) {
+    for (const item of once.filter(waiting)) {
       const known = firstDay.get(item.fact);
       firstDay.set(item.fact, known === undefined ? item.day : known == null || item.day == null ? null : known < item.day ? known : item.day);
     }
     return [
-      ...perDay.map((item) => line(`${item.key}@${item.day}`, item.key, item, item.day)),
-      ...once.map((item) => ({ ...item, day: firstDay.get(item.fact) })),
+      ...perDay.map((item) => ({ ...line(`${item.key}@${item.day}`, item.key, item, item.day), fresh: true })),
+      ...once.map((item) => (waiting(item) ? { ...item, day: firstDay.get(item.fact) } : item)),
     ].filter((item) => !item.checked);
+  }
+
+  // What the week's marks as ordered hold: each name, with the days it is held
+  // for as fresh food. It is read from the marks, not the lines, so ticking a
+  // line off as got or marking its meal as had afterwards changes nothing. A
+  // line's key is its name as `groceryKey` writes it, `|` and its unit, then
+  // `@` and the day for fresh food; an added item's key is `extra:` and its id.
+  function boughtBy(household, start, placed) {
+    const extras = new Map(
+      db
+        .prepare(`SELECT id, name FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`)
+        .all(household, start, start)
+        .map((extra) => [`extra:${extra.id}`, factKey(extra.name)]),
+    );
+    const bought = new Map();
+    for (const key of placed) {
+      const cut = key.indexOf("|");
+      const name = extras.get(key) ?? (cut >= 0 ? key.slice(0, cut).slice(0, 120) : null);
+      if (name == null) continue;
+      if (!bought.has(name)) bought.set(name, new Set());
+      const day = /@(\d{4}-\d{2}-\d{2})$/.exec(key);
+      if (day) bought.get(name).add(day[1]);
+    }
+    return bought;
   }
 
   // A line as the client is sent it.
@@ -1082,17 +1109,18 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
 
   api.get("/weeks/:start/orders", (req, res) => {
     const start = weekStart(req);
-    const lines = orderLines(req.household, start);
     const placed = new Set(
       db
         .prepare(`SELECT DISTINCT key FROM grocery_ordered WHERE household_id = ? AND ${NEAR_WEEK}`)
         .all(req.household, start, start)
         .map((row) => row.key),
     );
+    const lines = orderLines(req.household, start, placed);
     const { order_minimum: minimum } = db.prepare("SELECT order_minimum FROM households WHERE id = ?").get(req.household);
     const orders = buildOrders({
       days: weekDates(start),
       items: lines.filter((item) => !placed.has(item.key)),
+      bought: boughtBy(req.household, start, placed),
       minimum,
       target: minimum + LIMITS.orderMargin,
     });
