@@ -46,6 +46,12 @@ export type Entry = {
 export type PastTitle = { title: string; role: Role };
 export type GroceryItem = Ingredient & { key: string; section: string; checked: boolean; recipes: string[] };
 export type GroceryExtra = { id: number; name: string; checked: boolean };
+// How many weeks apart a staple comes back.
+export type Every = 1 | 2 | 4;
+// Something the household buys on a rhythm, as it is on one week's list.
+// every: how often it comes back, as chosen for this week and the weeks after.
+// skipped: left off this week's list and its orders.
+export type Staple = { id: number; name: string; section: string; every: Every; checked: boolean; skipped: boolean };
 // A line of the week's list as it is ordered. price_set means the person gave the price.
 // keys are the list lines it stands for, which is what marking it as ordered sends.
 export type OrderItem = { key: string; keys: string[]; name: string; label: string; day: string | null; price: number | null; price_set: boolean; kind: 'food' | 'household' };

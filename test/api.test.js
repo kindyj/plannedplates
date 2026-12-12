@@ -250,6 +250,26 @@ test("one household cannot read or change another's recipes and plan", async () 
   await call("POST", "/weeks/2026-12-07/copy", { token: other.token, body: { from: "2026-11-30", replace: true } });
   assert.deepEqual((await call("GET", "/weeks/2026-12-07/grocery", { token: owner.token })).body.extras.map((e) => e.name), ["1 leek"]);
   assert.deepEqual((await call("GET", "/weeks/2026-12-07/grocery", { token: other.token })).body.extras, []);
+
+  // A staple is its own household's: another can neither make one of its items, nor tick, change, order or remove it.
+  const water = (await call("POST", "/weeks/2026-12-07/grocery/extras", { token: owner.token, body: { name: "Case of water" } })).body.extra;
+  assert.equal((await call("POST", "/weeks/2026-12-07/staples", { token: other.token, body: { extra_id: water.id, every: 1 } })).status, 404);
+  const staple = (await call("POST", "/weeks/2026-12-07/staples", { token: owner.token, body: { extra_id: water.id, every: 1 } })).body.staple;
+  for (const body of [{ checked: true }, { skipped: true }, { every: 4 }, { section: "other" }]) {
+    assert.equal((await call("PUT", `/weeks/2026-12-07/staples/${staple.id}`, { token: other.token, body })).status, 404);
+  }
+  assert.equal((await call("DELETE", `/weeks/2026-12-07/staples/${staple.id}`, { token: other.token })).status, 404);
+  const key = `staple:${staple.id}`;
+  const placeKey = (person, placed) => call("PUT", "/weeks/2026-12-07/orders/placed", { token: person.token, body: { keys: [key], placed } });
+  await placeKey(other, true);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/orders", { token: owner.token })).body.ordered, []);
+  await placeKey(owner, true);
+  await placeKey(other, false);
+  const ownList = (await call("GET", "/weeks/2026-12-07/grocery", { token: owner.token })).body.staples;
+  assert.deepEqual(ownList.map((s) => [s.name, s.every, s.section, s.checked, s.skipped]), [["Case of water", 1, "pantry", false, false]]);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/orders", { token: owner.token })).body.ordered.map((i) => i.key), [key]);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/grocery", { token: other.token })).body.staples, []);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/orders", { token: other.token })).body.ordered, []);
 });
 
 test("a week holds typed meals and recipes, and a renamed recipe renames its planned meals", async () => {
@@ -977,6 +997,252 @@ test("a week's list holds a limited number of ticks", async () => {
   assert.equal((await tick("another week", "2026-12-14")).status, 200);
 });
 
+// Adds an item to a week's list and makes it a staple from that week.
+async function makeStaple(token, name, every, start = "2026-12-07") {
+  const extra = (await call("POST", `/weeks/${start}/grocery/extras`, { token, body: { name } })).body.extra;
+  const made = await call("POST", `/weeks/${start}/staples`, { token, body: { extra_id: extra.id, every } });
+  assert.equal(made.status, 201);
+  return made.body.staple;
+}
+
+test("an item added to the list becomes a staple, listed in the weeks its rhythm falls on", async () => {
+  clock += 16 * 60_000;
+  const { token } = await signUp();
+  const listed = async (start) => (await call("GET", `/weeks/${start}/grocery`, { token })).body.staples.map((s) => s.name);
+  const soap = (await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "Dish soap" } })).body.extra;
+  const keep = (every, start = "2026-12-07") => call("POST", `/weeks/${start}/staples`, { token, body: { extra_id: soap.id, every } });
+  assert.equal((await keep(3)).status, 400, "every week, every 2 weeks or every 4 weeks");
+  assert.equal((await keep(1, "2026-12-14")).status, 404, "only an item on that week's list");
+
+  const water = await makeStaple(token, "Case of water", 1);
+  assert.deepEqual(water, { id: water.id, name: "Case of water", section: "pantry", every: 1, checked: false, skipped: false });
+  await makeStaple(token, "Paper towels", 2);
+  // Named as the item was, with the section its words suggest.
+  const milk = await makeStaple(token, "2 gallons milk", 4);
+  assert.deepEqual([milk.name, milk.section], ["2 gallons milk", "dairy"]);
+
+  // The item is the staple's line in its week, not a second line.
+  const week = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body;
+  assert.deepEqual(week.extras.map((e) => e.name), ["Dish soap"]);
+  assert.deepEqual(week.staples.map((s) => s.name), ["2 gallons milk", "Case of water", "Paper towels"]);
+
+  // Listed from the week it was made in, on its rhythm.
+  assert.deepEqual(await listed("2026-11-30"), []);
+  assert.deepEqual(await listed("2026-12-14"), ["Case of water"]);
+  assert.deepEqual(await listed("2026-12-21"), ["Case of water", "Paper towels"]);
+  assert.deepEqual(await listed("2026-12-28"), ["Case of water"]);
+  assert.deepEqual(await listed("2027-01-04"), ["2 gallons milk", "Case of water", "Paper towels"]);
+
+  // Once weeks start on Wednesday, the rhythm keeps to the same weeks.
+  await call("PUT", "/household", { token, body: { week_starts_on: 3 } });
+  assert.deepEqual(await listed("2026-12-02"), []);
+  assert.deepEqual(await listed("2026-12-09"), ["2 gallons milk", "Case of water", "Paper towels"]);
+  assert.deepEqual(await listed("2026-12-16"), ["Case of water"]);
+  assert.deepEqual(await listed("2026-12-23"), ["Case of water", "Paper towels"]);
+});
+
+test("a staple is made and changed only from the first date of one of the household's weeks", async () => {
+  const { token } = await signUp();
+  const household = db.prepare("SELECT household_id AS id FROM users ORDER BY id DESC LIMIT 1").get().id;
+  const water = await makeStaple(token, "Case of water", 1);
+  const rows = () => db.prepare("SELECT week_start, checked FROM staple_weeks WHERE staple_id = ? ORDER BY week_start").all(water.id).map((r) => [r.week_start, r.checked]);
+  const tick = (start, checked = true) => call("PUT", `/weeks/${start}/staples/${water.id}`, { token, body: { checked } });
+  const checked = async (start) => (await call("GET", `/weeks/${start}/grocery`, { token })).body.staples.map((s) => s.checked);
+
+  // Weeks start on Monday: 12-14 starts one, and 12-16 and 12-18 do not.
+  const soap = (await call("POST", "/weeks/2026-12-14/grocery/extras", { token, body: { name: "Dish soap" } })).body.extra;
+  const refused = [
+    await call("POST", "/weeks/2026-12-16/staples", { token, body: { extra_id: soap.id, every: 1 } }),
+    await tick("2026-12-18"),
+    await call("PUT", `/weeks/2026-12-18/staples/${water.id}`, { token, body: { section: "other" } }),
+    await call("PUT", "/weeks/2026-12-18/orders/placed", { token, body: { keys: [`staple:${water.id}`], placed: true } }),
+    await call("DELETE", `/weeks/2026-12-18/staples/${water.id}`, { token }),
+  ];
+  assert.deepEqual(refused.map((r) => r.status), [400, 400, 400, 400, 400]);
+  assert.equal(refused[0].body.error, "That date does not start one of the household's weeks.");
+  assert.equal((await tick("2026-12-14")).status, 200);
+  assert.deepEqual(rows(), [["2026-12-07", 0], ["2026-12-14", 1]]);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM staples WHERE household_id = ?").get(household).n, 1);
+
+  // Once weeks start on Wednesday, the week of 12-16 holds the tick made on 12-14, and is where it is taken off.
+  await call("PUT", "/household", { token, body: { week_starts_on: 3 } });
+  assert.equal((await tick("2026-12-14")).status, 400);
+  assert.deepEqual(await checked("2026-12-09"), [false]);
+  assert.deepEqual(await checked("2026-12-16"), [true]);
+  assert.equal((await tick("2026-12-16", false)).status, 200);
+  assert.equal((await tick("2026-12-23")).status, 200);
+  assert.deepEqual(rows(), [["2026-12-07", 0], ["2026-12-14", 0], ["2026-12-23", 1]]);
+  // Back to Monday, the tick made on 12-23 is the week of 12-21's.
+  await call("PUT", "/household", { token, body: { week_starts_on: 1 } });
+  assert.deepEqual(await checked("2026-12-14"), [false]);
+  assert.deepEqual(await checked("2026-12-21"), [true]);
+});
+
+test("an item made a staple keeps its tick and its mark as ordered", async () => {
+  const { token } = await signUp();
+  const add = async (name) => (await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name } })).body.extra;
+  const water = await add("Case of water");
+  const towels = await add("Paper towels");
+  await call("PUT", `/grocery/extras/${water.id}`, { token, body: { checked: true } });
+  await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: [`extra:${towels.id}`], placed: true } });
+  for (const extra of [water, towels]) await call("POST", "/weeks/2026-12-07/staples", { token, body: { extra_id: extra.id, every: 1 } });
+
+  const list = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body;
+  assert.deepEqual(list.staples.map((s) => [s.name, s.checked]), [["Case of water", true], ["Paper towels", false]]);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/orders", { token })).body.ordered.map((i) => i.label), ["Paper towels"]);
+  const household = db.prepare("SELECT household_id AS id FROM users ORDER BY id DESC LIMIT 1").get().id;
+  assert.equal(db.prepare("SELECT count(*) AS n FROM grocery_ordered WHERE household_id = ? AND key LIKE 'extra:%'").get(household).n, 0);
+  // The next week starts afresh.
+  assert.deepEqual((await call("GET", "/weeks/2026-12-14/grocery", { token })).body.staples.map((s) => s.checked), [false, false]);
+});
+
+test("an item a placed suggestion added leaves its meal when it becomes a staple, and a hidden one cannot become one", async () => {
+  const { token } = await signUp();
+  const meal = (date, title, name) => ({ date, slot: "dinner", title, servings: 2, steps: [], ingredients: [{ quantity: 1, unit: "", name, on_hand: false }] });
+  const accepted = await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [meal("2026-12-09", "Leek soup", "leek"), meal("2026-12-10", "Carrot stew", "carrot")] } });
+  const [soup, stew] = accepted.body.entries;
+  const list = async () => (await call("GET", "/weeks/2026-12-07/grocery", { token })).body;
+  const [leek, carrot] = (await list()).extras;
+  const keep = (extra) => call("POST", "/weeks/2026-12-07/staples", { token, body: { extra_id: extra.id, every: 1 } });
+
+  // Not marked as had, a meal's recipe is on the list and its items to buy are hidden: they cannot be made staples.
+  await call("PUT", `/plan/${stew.id}/have`, { token, body: { have: false } });
+  assert.equal((await keep(carrot)).status, 404);
+
+  // A shown item becomes a staple of its own: marking its meal as not had, or deleting the meal, leaves it on the list.
+  assert.equal((await keep(leek)).status, 201);
+  await call("PUT", `/plan/${soup.id}/have`, { token, body: { have: false } });
+  assert.deepEqual((await list()).staples.map((s) => s.name), ["1 leek"]);
+  await call("DELETE", `/plan/${soup.id}`, { token });
+  assert.deepEqual((await list()).staples.map((s) => s.name), ["1 leek"]);
+  assert.deepEqual((await list()).extras, []);
+});
+
+test("a staple is ticked off and skipped one week at a time", async () => {
+  const { token } = await signUp();
+  const water = await makeStaple(token, "Case of water", 1);
+  const change = (start, body) => call("PUT", `/weeks/${start}/staples/${water.id}`, { token, body });
+  const state = async (start) => (await call("GET", `/weeks/${start}/grocery`, { token })).body.staples.map((s) => [s.every, s.checked, s.skipped]);
+
+  assert.equal((await change("2026-12-07", { checked: true })).status, 200);
+  assert.equal((await change("2026-12-14", { skipped: true })).status, 200);
+  assert.deepEqual(await state("2026-12-07"), [[1, true, false]]);
+  assert.deepEqual(await state("2026-12-14"), [[1, false, true]]);
+  assert.deepEqual(await state("2026-12-21"), [[1, false, false]]);
+  await change("2026-12-14", { skipped: false });
+  assert.deepEqual(await state("2026-12-14"), [[1, false, false]]);
+  assert.equal((await change("2026-11-30", { checked: true })).status, 404, "not on that week's list");
+  assert.equal((await change("2026-11-30", { every: 2 })).status, 404, "not on that week's list");
+  assert.equal((await change("2026-12-07", { every: 3 })).status, 400);
+
+  // Choosing a section moves it there in every week.
+  assert.equal((await change("2027-01-25", { section: "other" })).status, 200);
+  assert.equal((await change("2027-01-25", { section: "aisle 9" })).status, 400);
+  const moved = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body.staples;
+  assert.deepEqual(moved.map((s) => [s.section, s.every]), [["other", 1]]);
+});
+
+test("a new rhythm holds from the week it is chosen in, and earlier weeks keep the one they had", async () => {
+  const { token } = await signUp();
+  const water = await makeStaple(token, "Case of water", 1);
+  const change = (start, body) => call("PUT", `/weeks/${start}/staples/${water.id}`, { token, body });
+  const every = async (start) => (await call("GET", `/weeks/${start}/grocery`, { token })).body.staples.map((s) => s.every);
+  const weeks = async (...starts) => Promise.all(starts.map(every));
+  const ordered = async (start) => (await call("GET", `/weeks/${start}/orders`, { token })).body.orders.flatMap((o) => o.items.map((i) => i.label));
+
+  // Every 2 weeks from the week of 12-14: the week of 12-07, and its orders, still hold the water.
+  assert.equal((await change("2026-12-14", { every: 2 })).status, 200);
+  assert.deepEqual(await weeks("2026-12-07", "2026-12-14", "2026-12-21", "2026-12-28"), [[1], [2], [], [2]]);
+  assert.deepEqual(await ordered("2026-12-07"), ["Case of water"]);
+
+  // A second change, from the week of 12-28, leaves the weeks before it as they were.
+  assert.equal((await change("2026-12-28", { every: 4 })).status, 200);
+  assert.deepEqual(await weeks("2026-12-07", "2026-12-14", "2026-12-21", "2026-12-28", "2027-01-04", "2027-01-25"), [[1], [2], [], [4], [], [4]]);
+  // A change from an earlier week holds until the week of the later one.
+  assert.equal((await change("2026-12-14", { every: 1 })).status, 200);
+  assert.deepEqual(await weeks("2026-12-07", "2026-12-14", "2026-12-21", "2026-12-28", "2027-01-04"), [[1], [1], [1], [4], []]);
+  // Choosing the rhythm a week already has changes nothing.
+  const rows = () => db.prepare("SELECT count(*) AS n FROM staple_weeks WHERE staple_id = ?").get(water.id).n;
+  const before = rows();
+  assert.equal((await change("2026-12-21", { every: 1 })).status, 200);
+  assert.equal(rows(), before);
+});
+
+test("a staple ticked off in a week it is not due in stays on that week's list when the tick is taken off", async () => {
+  const { token } = await signUp();
+  const water = await makeStaple(token, "Case of water", 1);
+  const change = (start, body) => call("PUT", `/weeks/${start}/staples/${water.id}`, { token, body });
+  const state = async (start) => (await call("GET", `/weeks/${start}/grocery`, { token })).body.staples.map((s) => [s.every, s.checked, s.skipped]);
+
+  // Ticked off in the week of 12-21, then every 4 weeks from 12-14: 12-21 keeps it, 12-28 does not list it.
+  await change("2026-12-21", { checked: true });
+  await change("2026-12-14", { every: 4 });
+  assert.deepEqual(await state("2026-12-21"), [[4, true, false]]);
+  assert.deepEqual(await state("2026-12-28"), []);
+  // Unticked, it is still there, and can be ticked off again.
+  assert.equal((await change("2026-12-21", { checked: false })).status, 200);
+  assert.deepEqual(await state("2026-12-21"), [[4, false, false]]);
+  assert.equal((await change("2026-12-21", { checked: true })).status, 200);
+  assert.deepEqual(await state("2026-12-21"), [[4, true, false]]);
+});
+
+test("a staple removed for good stays only in the week it is removed from, if it was ticked off or ordered there", async () => {
+  const { token } = await signUp();
+  const household = db.prepare("SELECT household_id AS id FROM users ORDER BY id DESC LIMIT 1").get().id;
+  const list = async (start) => {
+    const { extras, staples } = (await call("GET", `/weeks/${start}/grocery`, { token })).body;
+    return { extras: extras.map((e) => [e.name, e.checked]), staples: staples.map((s) => s.name) };
+  };
+  const remove = (start, staple) => call("DELETE", `/weeks/${start}/staples/${staple.id}`, { token });
+  const water = await makeStaple(token, "Case of water", 1);
+  await call("PUT", `/weeks/2026-12-07/staples/${water.id}`, { token, body: { checked: true } });
+  await call("PUT", "/weeks/2026-12-14/orders/placed", { token, body: { keys: [`staple:${water.id}`], placed: true } });
+  await call("PUT", `/weeks/2026-12-21/staples/${water.id}`, { token, body: { checked: true } });
+
+  // Removed from the week of 12-14, where it was ordered: that week keeps it, still ordered, and no other week lists it.
+  assert.equal((await remove("2026-12-14", water)).status, 200);
+  assert.deepEqual(await list("2026-12-14"), { extras: [["Case of water", false]], staples: [] });
+  assert.deepEqual((await call("GET", "/weeks/2026-12-14/orders", { token })).body.ordered.map((i) => i.label), ["Case of water"]);
+  for (const start of ["2026-12-07", "2026-12-21", "2026-12-28"]) assert.deepEqual(await list(start), { extras: [], staples: [] });
+  assert.equal(db.prepare("SELECT count(*) AS n FROM staple_weeks WHERE staple_id = ?").get(water.id).n, 0);
+  assert.equal((await remove("2026-12-14", water)).status, 404);
+
+  // Removed from a week where nothing was done with it, it leaves nothing behind.
+  const towels = await makeStaple(token, "Paper towels", 1);
+  await call("PUT", `/weeks/2026-12-07/staples/${towels.id}`, { token, body: { checked: true } });
+  assert.equal((await remove("2026-12-28", towels)).status, 200);
+  for (const start of ["2026-12-07", "2026-12-28"]) assert.deepEqual((await list(start)).staples, []);
+  assert.deepEqual((await list("2026-12-07")).extras, []);
+
+  // A week that holds as many added items as it may loses the staple with the rest: the removal still goes ahead.
+  const soap = await makeStaple(token, "Dish soap", 1);
+  await call("PUT", `/weeks/2026-12-07/staples/${soap.id}`, { token, body: { checked: true } });
+  const fill = db.prepare("INSERT INTO grocery_extras (household_id, week_start, name) VALUES (?, '2026-12-07', 'Filler')");
+  for (let n = 0; n < LIMITS.extrasPerWeek; n++) fill.run(household);
+  assert.equal((await remove("2026-12-07", soap)).status, 200);
+  const week = await list("2026-12-07");
+  assert.deepEqual([week.extras.length, week.extras.some(([name]) => name === "Dish soap"), week.staples], [LIMITS.extrasPerWeek, false, []]);
+});
+
+test("a household keeps a limited number of staples, and they go with the household", async () => {
+  const person = await signUp();
+  const { token } = person;
+  const household = db.prepare("SELECT household_id AS id FROM users WHERE email = ?").get(person.email).id;
+  const fill = db.prepare("INSERT INTO staples (household_id, name, section) VALUES (?, ?, 'pantry') RETURNING id");
+  const weekly = db.prepare("INSERT INTO staple_weeks (staple_id, week_start, every) VALUES (?, '2026-12-07', 1)");
+  for (let n = 1; n < LIMITS.staples; n++) weekly.run(fill.get(household, `Thing ${n}`).id);
+  const water = await makeStaple(token, "Case of water", 1);
+  const soap = (await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "Dish soap" } })).body.extra;
+  assert.equal((await call("POST", "/weeks/2026-12-07/staples", { token, body: { extra_id: soap.id, every: 1 } })).status, 400);
+  const list = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body;
+  assert.deepEqual([list.staples.length, list.extras.map((e) => e.name)], [LIMITS.staples, ["Dish soap"]], "the item stays on the list");
+
+  await call("PUT", `/weeks/2026-12-07/staples/${water.id}`, { token, body: { checked: true } });
+  assert.equal((await call("DELETE", "/account", { token, body: { password: PASSWORD } })).status, 200);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM staples WHERE household_id = ?").get(household).n, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM staple_weeks WHERE staple_id = ?").get(water.id).n, 0);
+});
+
 test("a week's list is split into orders that each reach the target, first day and household items first", () => {
   const days = ["2026-12-09", "2026-12-10", "2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-15"];
   const food = (name, day, price, group = name, quantity = 2) => ({ key: `${group}@${day}`, keys: [`${group}@${day}`], group, fact: name, name, day, price, kind: "food", quantity });
@@ -1365,6 +1631,84 @@ test("fresh food for a later day is bought again in that day's order", async () 
   ]);
   await place(0, "2026-12-14");
   assert.deepEqual(await orders("2026-12-14"), [[["2026-12-18"], 40, false]]);
+});
+
+test("staples are priced like any item and bought in the week's first order, each week", async () => {
+  clock += 16 * 60_000;
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  const week = async (start = "2026-12-07") => (await call("GET", `/weeks/${start}/orders`, { token })).body;
+  const orders = async (start) => (await week(start)).orders.map((o) => [o.days, o.items.map((i) => i.label).sort(), o.total]);
+  const place = async (label, placed) => {
+    const lines = [...(await week()).orders.flatMap((o) => o.items), ...(await week()).ordered];
+    await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: lines.find((i) => i.label === label).keys, placed } });
+  };
+  for (const [name, price] of [["steak", 40], ["salmon", 40], ["rice", 5]]) await call("PUT", "/items/fact", { token, body: { name, price, kind: "food" } });
+  const recipe = (await call("POST", "/recipes", { token, body: { title: "Steak and rice", ingredients_text: "1 lb steak\n1 cup rice" } })).body.recipe;
+  await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", recipe_id: recipe.id } });
+  await call("POST", "/plan", { token, body: { date: "2026-12-11", slot: "dinner", title: "Salmon" } });
+  const water = await makeStaple(token, "Case of water", 1);
+  await makeStaple(token, "Rice", 2);
+
+  // Unpriced, the water counts as nothing; the rice is counted once in the order that holds both rice lines.
+  assert.equal((await week()).unknown, 1);
+  assert.deepEqual(await orders(), [
+    [["2026-12-07"], ["1 cup rice", "1 lb steak", "Case of water", "Rice"], 45],
+    [["2026-12-11"], ["Salmon"], 40],
+  ]);
+  assert.equal((await call("POST", "/weeks/2026-12-07/orders/estimate", { token })).body.estimated, 1);
+  assert.deepEqual(priceCalls.at(-1), ["Case of water"]);
+  const first = (await week()).orders[0].items.find((i) => i.label === "Case of water");
+  assert.deepEqual([first.price, first.price_set, first.kind, first.day], [4, false, "household", null]);
+  // The person's own price is kept, as for any item.
+  await call("PUT", "/items/fact", { token, body: { name: "Case of water", price: 5 } });
+  assert.deepEqual((await orders())[0][2], 50);
+
+  // An order already placed that holds the rice does not make the staple count as nothing: it is a purchase of its own.
+  await place("1 cup rice", true);
+  assert.deepEqual((await orders())[0], [["2026-12-07"], ["1 lb steak", "Case of water", "Rice"], 50]);
+  // Once the staple is ordered, it holds the rice for the recipe's line.
+  await place("1 cup rice", false);
+  await place("Rice", true);
+  assert.deepEqual((await orders())[0], [["2026-12-07"], ["1 cup rice", "1 lb steak", "Case of water"], 45]);
+  assert.deepEqual((await week()).ordered.map((i) => i.label), ["Rice"]);
+
+  // A staple ticked off or skipped this week is not ordered.
+  await call("PUT", `/weeks/2026-12-07/staples/${water.id}`, { token, body: { skipped: true } });
+  assert.deepEqual((await orders())[0], [["2026-12-07"], ["1 cup rice", "1 lb steak"], 40]);
+  await call("PUT", `/weeks/2026-12-07/staples/${water.id}`, { token, body: { skipped: false, checked: true } });
+  assert.deepEqual((await orders())[0], [["2026-12-07"], ["1 cup rice", "1 lb steak"], 40]);
+
+  // Each week is ordered on its own: next week the water is to order again, and the rice comes every other week.
+  assert.deepEqual(await orders("2026-12-14"), [[[], ["Case of water"], 5]]);
+  assert.deepEqual((await week("2026-12-14")).ordered, []);
+  assert.deepEqual(await orders("2026-12-21"), [[[], ["Case of water", "Rice"], 10]]);
+});
+
+test("a price and kind the person set stay with an item when it becomes a staple, and when the staple is removed", async () => {
+  clock += 16 * 60_000;
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  const week = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const chicken = (w) => [...w.orders.flatMap((o) => o.items), ...w.ordered].find((i) => i.label === "2 lb chicken");
+
+  await call("PUT", "/items/fact", { token, body: { name: "2 lb chicken", price: 9, kind: "food" } });
+  const staple = await makeStaple(token, "2 lb chicken", 1);
+  const made = await week();
+  assert.deepEqual([chicken(made).price, chicken(made).price_set, chicken(made).kind, made.unknown], [9, true, "food", 0]);
+  // Nothing is left to estimate, so nothing is asked.
+  const asked = priceCalls.length;
+  assert.equal((await call("POST", "/weeks/2026-12-07/orders/estimate", { token })).body.estimated, 0);
+  assert.equal(priceCalls.length, asked);
+
+  // Ordered, then removed: the week keeps it as an added item, at the person's price.
+  await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: [`staple:${staple.id}`], placed: true } });
+  assert.equal((await call("DELETE", `/weeks/2026-12-07/staples/${staple.id}`, { token })).status, 200);
+  const removed = await week();
+  assert.deepEqual(removed.ordered.map((i) => [i.label, i.price, i.price_set, i.kind]), [["2 lb chicken", 9, true, "food"]]);
+  assert.equal(removed.unknown, 0);
 });
 
 test("two people share a household: invite, accept, the same data, remove and leave", async () => {
