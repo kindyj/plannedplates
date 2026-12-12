@@ -27,3 +27,10 @@ export function weekdayName(date) {
 export function weekDates(start) {
   return Array.from({ length: 7 }, (_, i) => addDays(start, i));
 }
+
+// The first date of the week `date` is in, for a household whose weeks start
+// on `startsOn`, numbered as JavaScript does: 0 is Sunday.
+export function weekStartOf(date, startsOn) {
+  const day = new Date(`${date}T00:00:00Z`).getUTCDay();
+  return addDays(date, -((day - startsOn + 7) % 7));
+}

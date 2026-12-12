@@ -3,7 +3,7 @@ import { join } from "node:path";
 import express from "express";
 import { z } from "zod";
 import { bearerToken, hashPassword, hashToken, newToken, SESSION_DAYS, verifyPassword } from "./auth.js";
-import { addDays, daysBetween, isDate, weekDates, weekdayName } from "./dates.js";
+import { addDays, daysBetween, isDate, weekDates, weekdayName, weekStartOf } from "./dates.js";
 import { transaction } from "./db.js";
 import { buildGroceryList, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, SECTIONS } from "./ingredients.js";
 import { buildOrders, factKey, mergeLines } from "./batches.js";
@@ -100,6 +100,13 @@ const SideBody = z.object({
 // within three days of exactly one week's start, whichever day weeks start on.
 // Takes the week's first date twice.
 const NEAR_WEEK = "week_start BETWEEN date(?, '-3 days') AND date(?, '+3 days')";
+
+// An added item a placed suggestion put on the list for a meal is left off it
+// while that meal is not marked as had, since the meal's recipe is listed
+// then. It is kept, with its tick and any mark as ordered, and shows again when
+// the meal is marked as had.
+const SHOWN = `NOT EXISTS (SELECT 1 FROM plan_entries p
+  WHERE p.id = grocery_extras.entry_id AND p.household_id = grocery_extras.household_id AND p.have = 0)`;
 
 // The store sections whose food does not keep for a week.
 const FRESH = ["produce", "meat", "dairy", "bakery"];
@@ -473,11 +480,11 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     );
   }
 
-  // Must run inside a transaction, and before the meal is deleted when it is.
-  // A placed suggestion lets go of the items to buy it added: those not ticked
-  // off or put in an order leave the list, and the rest stay as items added by hand.
-  // An item's mark as ordered is read with its week's marks, as the orders
-  // route reads them.
+  // Must run inside a transaction, when a meal is deleted (before it is) or
+  // moved to another week. A placed suggestion lets go of the items to buy it
+  // added: those not ticked off or put in an order leave the list, and the
+  // rest stay as items added by hand. An item's mark as ordered is read with
+  // its week's marks, as the orders route reads them.
   function releaseItems(household, entryId) {
     const items = db.prepare("SELECT id, week_start FROM grocery_extras WHERE household_id = ? AND entry_id = ? AND checked = 0").all(household, entryId);
     const marks = new Map();
@@ -491,6 +498,21 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     const remove = db.prepare("DELETE FROM grocery_extras WHERE id = ? AND household_id = ?");
     for (const item of items) if (!orderedIn(item.week_start).has(`extra:${item.id}`)) remove.run(item.id, household);
     db.prepare("UPDATE grocery_extras SET entry_id = NULL WHERE household_id = ? AND entry_id = ?").run(household, entryId);
+  }
+
+  // Whether moving a meal from one day to another takes it to another week,
+  // as the list shows weeks: the items to buy a placed suggestion added for it
+  // would not be on the list of the week it moves to (see NEAR_WEEK), or, when
+  // it has none, that week is not the one it was in.
+  function changesWeek(household, entryId, from, to) {
+    if (from === to) return false;
+    const { week_starts_on: startsOn } = db.prepare("SELECT week_starts_on FROM households WHERE id = ?").get(household);
+    const week = weekStartOf(to, startsOn);
+    const items = db
+      .prepare(`SELECT ${NEAR_WEEK} AS listed FROM grocery_extras WHERE household_id = ? AND entry_id = ?`)
+      .all(week, week, household, entryId);
+    if (items.length > 0) return items.some((item) => !item.listed);
+    return week !== weekStartOf(from, startsOn);
   }
 
   // An entry is either one of the household's recipes or a title typed in.
@@ -526,16 +548,12 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       if (!current) throw new HttpError(404, "That meal was not found.");
       // A meal moved to another day counts against that day like a new one.
       if (current.date !== entry.date) requireRoomOn(req.household, entry.date);
-      // A placed suggestion moved out of the week its items to buy are listed
-      // for is on its new week's list in full, as a copied meal is: what was
-      // on hand was judged for the week it was suggested in.
-      const elsewhere = db
-        .prepare(
-          "SELECT 1 FROM grocery_extras WHERE household_id = ? AND entry_id = ? AND ? NOT BETWEEN week_start AND date(week_start, '+6 days') LIMIT 1",
-        )
-        .get(req.household, id, entry.date);
-      const have = entry.have && !elsewhere;
-      if (!have) releaseItems(req.household, id);
+      // A meal moved to another week starts on that week's list, as a copied
+      // meal does: "Have it" described the week it was set for. The items to
+      // buy a placed suggestion added for it stay behind, so they go.
+      const away = changesWeek(req.household, id, current.date, entry.date);
+      if (away) releaseItems(req.household, id);
+      const have = entry.have && !away;
       return db
         .prepare(
           `UPDATE plan_entries SET date = ?, slot = ?, recipe_id = ?, title = ?, note = ?, role = ?, have = ? WHERE id = ? AND household_id = ? RETURNING ${ENTRY_COLUMNS}`,
@@ -546,18 +564,13 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   });
 
   // Marks a meal as already had, or not, and changes nothing else about it.
-  // Once it is not, its recipe is on the list, so the items to buy a placed
-  // suggestion added for it go.
+  // The items to buy a placed suggestion added for it are hidden while it is
+  // not (see SHOWN).
   api.put("/plan/:id/have", (req, res) => {
     const body = parse(z.object({ have: z.boolean() }), req.body);
-    const id = Number(req.params.id);
-    const updated = transaction(db, () => {
-      const updated = db
-        .prepare(`UPDATE plan_entries SET have = ? WHERE id = ? AND household_id = ? RETURNING ${ENTRY_COLUMNS}`)
-        .get(body.have ? 1 : 0, id, req.household);
-      if (updated && !body.have) releaseItems(req.household, id);
-      return updated;
-    });
+    const updated = db
+      .prepare(`UPDATE plan_entries SET have = ? WHERE id = ? AND household_id = ? RETURNING ${ENTRY_COLUMNS}`)
+      .get(body.have ? 1 : 0, Number(req.params.id), req.household);
     if (!updated) throw new HttpError(404, "That meal was not found.");
     res.json({ entry: entryOut(updated) });
   });
@@ -616,7 +629,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // from food on hand, and a new recipe unless it is one the household
   // already keeps; the ingredients that were not on hand go on the week's
   // grocery list as added items, which name the meal they are for (see
-  // releaseItems).
+  // SHOWN and releaseItems).
   api.post("/plan/accept", (req, res) => {
     const place = { date, slot: z.enum(SLOTS) };
     const Accepted = z.object({
@@ -655,6 +668,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
         return { meal, kept, toBuy: ingredientsOf(kept.id).filter((row) => !have.has(row.name)) };
       });
       const buying = placed.reduce((n, one) => n + one.toBuy.length, 0);
+      // Hidden items count too: they are kept, and show again.
       const extras = db
         .prepare(`SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`)
         .get(req.household, week, week).n;
@@ -715,7 +729,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   }
 
   // A week's list: the ingredients of its planned meals added up, and the
-  // items added by hand.
+  // items added by hand or by a placed suggestion.
   function weekList(household, start, rows = weekRows(household, start)) {
     const checked = new Set(
       db
@@ -724,7 +738,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
         .map((row) => row.key),
     );
     const extras = db
-      .prepare(`SELECT id, name, checked FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK} ORDER BY id`)
+      .prepare(`SELECT id, name, checked FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK} AND ${SHOWN} ORDER BY id`)
       .all(household, start, start);
     return {
       items: buildGroceryList(rows).map((item) => ({
@@ -760,6 +774,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   api.post("/weeks/:start/grocery/extras", (req, res) => {
     const start = weekStart(req);
     const body = parse(z.object({ name: text(120).min(1) }), req.body);
+    // Hidden items count too: they are kept, and show again.
     const count = db
       .prepare(`SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`)
       .get(req.household, start, start).n;
@@ -1120,7 +1135,8 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
 
   // What the week's marks as ordered hold: each name, with the days it is held
   // for as fresh food. It is read from the marks, not the lines, so ticking a
-  // line off as got or marking its meal as had afterwards changes nothing. A
+  // line off as got or marking its meal as had afterwards changes nothing, and
+  // an added item hidden from the list (see SHOWN) still holds its name. A
   // line's key is its name as `groceryKey` writes it, `|` and its unit, then
   // `@` and the day for fresh food; an added item's key is `extra:` and its id.
   function boughtBy(household, start, placed) {
