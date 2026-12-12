@@ -125,30 +125,32 @@ CREATE TABLE IF NOT EXISTS grocery_ordered (
   PRIMARY KEY (household_id, week_start, key)
 );
 
--- What a household buys again and again: on the list every 1, 2 or 4 weeks,
--- counted from the week that holds the date in since.
+-- What a household buys again and again, named as the item it was made from.
+-- How often it comes back is kept with its weeks, in staple_weeks.every.
 CREATE TABLE IF NOT EXISTS staples (
   id INTEGER PRIMARY KEY,
   household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
-  quantity REAL,
-  unit TEXT NOT NULL DEFAULT '',
-  section TEXT NOT NULL,
-  every INTEGER NOT NULL CHECK (every IN (1, 2, 4)),
-  since TEXT NOT NULL
+  section TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS staples_household ON staples(household_id);
 
 -- What was done with a staple in one week, stored against the first date of
--- that week as a week's ticks are. It goes with the staple.
+-- that week as a week's ticks are. every, when set, is how many weeks apart it
+-- comes back from that week on, until a later week sets it again; the week a
+-- staple is made in sets it. It goes with the staple.
 CREATE TABLE IF NOT EXISTS staple_weeks (
   staple_id INTEGER NOT NULL REFERENCES staples(id) ON DELETE CASCADE,
   week_start TEXT NOT NULL,
   checked INTEGER NOT NULL DEFAULT 0,
   skipped INTEGER NOT NULL DEFAULT 0,
   ordered INTEGER NOT NULL DEFAULT 0,
+  every INTEGER CHECK (every IN (1, 2, 4)),
   PRIMARY KEY (staple_id, week_start)
 );
+-- The weeks that set a staple's rhythm, so the one a week follows is found
+-- without reading the weeks between.
+CREATE INDEX IF NOT EXISTS staple_rhythms ON staple_weeks(staple_id, week_start) WHERE every IS NOT NULL;
 `;
 
 // WAL needs shared memory, which a network disk cannot give (Azure App

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { bearerToken, hashPassword, hashToken, newToken, SESSION_DAYS, verifyPassword } from "./auth.js";
 import { addDays, daysBetween, isDate, weekDates, weekdayName, weekStartOf } from "./dates.js";
 import { transaction } from "./db.js";
-import { buildGroceryList, guessSection, ingredientLabel, parseIngredientLine, parseIngredients, recipesThatFit, recipesUsing, SECTIONS } from "./ingredients.js";
+import { buildGroceryList, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, SECTIONS } from "./ingredients.js";
 import { buildOrders, factKey, mergeLines } from "./batches.js";
 import { AiError, SLOTS } from "./suggest.js";
 import { createThrottle } from "./throttle.js";
@@ -106,12 +106,13 @@ const NEAR_WEEK = "week_start BETWEEN date(?, '-3 days') AND date(?, '+3 days')"
 // How many weeks apart a staple comes back.
 const Every = z.number().int().refine((n) => [1, 2, 4].includes(n), "must be 1, 2 or 4");
 
-// Whether a staple is due in the week that starts on `start`: every `every`
-// weeks from the week that holds its `since`. Weeks are counted as NEAR_WEEK
-// finds them, so the count holds whichever day the household's weeks start on.
-function stapleDue(staple, start) {
-  const weeks = Math.round(daysBetween(staple.since, start) / 7);
-  return weeks >= 0 && weeks % staple.every === 0;
+// Whether a staple is due in the week that starts on `start`, by the rhythm
+// set in the week that starts on `since`: every `every` weeks from that week.
+// Weeks are counted as NEAR_WEEK finds them, so the count holds whichever day
+// the household's weeks start on.
+function stapleDue({ every, since }, start) {
+  const weeks = Math.round(daysBetween(since, start) / 7);
+  return weeks >= 0 && weeks % every === 0;
 }
 
 // An added item a placed suggestion put on the list for a meal is left off it
@@ -742,26 +743,29 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   }
 
   // The household's staples on the list of the week that starts on `start`,
-  // each with what was done with it that week: those due that week, and any
-  // ticked off or put in an order that week, which keeps it whatever its
-  // rhythm has become since.
+  // each with the rhythm it follows that week, the one set in the latest week
+  // up to it, and what was done with it that week. A staple is listed in the
+  // weeks it is due, and in any week where something was done with it, which
+  // keeps it there whatever its rhythm becomes and after a tick is taken off.
   function staplesOn(household, start) {
     return db
       .prepare(
-        `SELECT s.id, s.name, s.quantity, s.unit, s.section, s.every, s.since,
+        `SELECT s.id, s.name, s.section, r.every, r.week_start AS since, count(w.staple_id) AS done,
            coalesce(max(w.checked), 0) AS checked, coalesce(max(w.skipped), 0) AS skipped, coalesce(max(w.ordered), 0) AS ordered
-         FROM staples s LEFT JOIN staple_weeks w ON w.staple_id = s.id AND ${NEAR_WEEK}
+         FROM staples s
+         JOIN staple_weeks r ON r.staple_id = s.id AND r.week_start = (
+           SELECT max(week_start) FROM staple_weeks
+           WHERE staple_id = s.id AND every IS NOT NULL AND week_start <= date(?, '+3 days'))
+         LEFT JOIN staple_weeks w ON w.staple_id = s.id AND w.${NEAR_WEEK}
          WHERE s.household_id = ? GROUP BY s.id ORDER BY s.name COLLATE NOCASE, s.id`,
       )
-      .all(start, start, household)
-      .filter((staple) => stapleDue(staple, start) || staple.checked === 1 || staple.ordered === 1);
+      .all(start, start, start, household)
+      .filter((staple) => staple.done > 0 || stapleDue(staple, start));
   }
 
-  const stapleOut = ({ id, name, quantity, unit, section, every, checked, skipped }) => ({
+  const stapleOut = ({ id, name, section, every, checked, skipped }) => ({
     id,
     name,
-    quantity,
-    unit,
     section,
     every,
     checked: checked === 1,
@@ -769,7 +773,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   });
 
   // A week's list: the ingredients of its planned meals added up, the items
-  // added by hand or by a placed suggestion, and the staples due.
+  // added by hand or by a placed suggestion, and its staples (see staplesOn).
   function weekList(household, start, rows = weekRows(household, start)) {
     const checked = new Set(
       db
@@ -854,19 +858,40 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     return staple;
   }
 
-  // Must run inside a transaction, for one of the household's staples.
-  // Records whether it is ticked off, skipped or put in an order in the week
-  // that starts on `start`, in the row that week owns (see NEAR_WEEK).
-  function setStapleWeek(stapleId, start, column, value) {
-    const changed = db.prepare(`UPDATE staple_weeks SET ${column} = ? WHERE staple_id = ? AND ${NEAR_WEEK}`).run(value ? 1 : 0, stapleId, start, start);
-    if (changed.changes === 0 && value) db.prepare(`INSERT INTO staple_weeks (staple_id, week_start, ${column}) VALUES (?, ?, 1)`).run(stapleId, start);
+  // Whether `start` is the first date of one of the household's weeks as they
+  // start now. Rows stored when weeks started on another day are still found,
+  // with NEAR_WEEK.
+  function startsWeek(household, start) {
+    const { week_starts_on: startsOn } = db.prepare("SELECT week_starts_on FROM households WHERE id = ?").get(household);
+    return weekStartOf(start, startsOn) === start;
+  }
+  const NOT_A_WEEK = "That date does not start one of the household's weeks.";
+
+  // The week on screen, for a route that records something about a staple in it.
+  function stapleWeek(req) {
+    const start = weekStart(req);
+    if (!startsWeek(req.household, start)) throw new HttpError(400, NOT_A_WEEK);
+    return start;
   }
 
-  // Makes an item added to the week's list a staple, from that week on. The
-  // item becomes the staple's line in that week, with its tick and any mark
-  // as ordered.
+  // Must run inside a transaction, for one of the household's staples.
+  // Records, in the week that starts on `start`, whether it is ticked off,
+  // skipped or put in an order, or how often it comes back from that week on,
+  // in the row that week owns (see NEAR_WEEK).
+  function setStapleWeek(stapleId, start, column, value) {
+    const stored = value === true ? 1 : value === false ? 0 : value;
+    const changed = db.prepare(`UPDATE staple_weeks SET ${column} = ? WHERE staple_id = ? AND ${NEAR_WEEK}`).run(stored, stapleId, start, start);
+    if (changed.changes === 0 && stored) {
+      db.prepare(`INSERT INTO staple_weeks (staple_id, week_start, ${column}) VALUES (?, ?, ?)`).run(stapleId, start, stored);
+    }
+  }
+
+  // Makes an item added to the week's list a staple, every `every` weeks from
+  // that week on. The item becomes the staple's line in that week, with its
+  // tick and any mark as ordered. The staple is named as the item was, so the
+  // price and kind remembered for the item are the staple's.
   api.post("/weeks/:start/staples", (req, res) => {
-    const start = weekStart(req);
+    const start = stapleWeek(req);
     const body = parse(z.object({ extra_id: z.number().int().positive(), every: Every }), req.body);
     const id = transaction(db, () => {
       const extra = db
@@ -875,29 +900,32 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       if (!extra) throw new HttpError(404, "That item is not on this week's list.");
       const count = db.prepare("SELECT count(*) AS n FROM staples WHERE household_id = ?").get(req.household).n;
       if (count >= LIMITS.staples) throw new HttpError(400, `A household keeps at most ${LIMITS.staples} staples.`);
-      const { quantity, unit, name, section } = parseIngredientLine(extra.name);
       const staple = db
-        .prepare("INSERT INTO staples (household_id, name, quantity, unit, section, every, since) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id")
-        .get(req.household, name, quantity, unit, section, body.every, start);
+        .prepare("INSERT INTO staples (household_id, name, section) VALUES (?, ?, ?) RETURNING id")
+        .get(req.household, extra.name, guessSection(extra.name));
       // The item's mark is stored by a week that lists it, so within three days of its own.
       const ordered =
         db
           .prepare(`DELETE FROM grocery_ordered WHERE household_id = ? AND ${NEAR_WEEK} AND key = ? RETURNING key`)
           .all(req.household, extra.week_start, extra.week_start, `extra:${extra.id}`).length > 0;
       db.prepare("DELETE FROM grocery_extras WHERE id = ?").run(extra.id);
-      if (extra.checked === 1 || ordered) {
-        db.prepare("INSERT INTO staple_weeks (staple_id, week_start, checked, ordered) VALUES (?, ?, ?, ?)").run(staple.id, start, extra.checked, ordered ? 1 : 0);
-      }
+      db.prepare("INSERT INTO staple_weeks (staple_id, week_start, every, checked, ordered) VALUES (?, ?, ?, ?, ?)").run(
+        staple.id,
+        start,
+        body.every,
+        extra.checked,
+        ordered ? 1 : 0,
+      );
       return staple.id;
     });
     res.status(201).json({ staple: stapleOut(staplesOn(req.household, start).find((staple) => staple.id === id)) });
   });
 
-  // Changes a staple from the week on screen: whether it is ticked off or
-  // skipped that week, its section, or its rhythm, which then counts from that
-  // week, so that week keeps it.
+  // Changes a staple from the week on screen: its section; or, in a week that
+  // lists it, whether it is ticked off or skipped there, or how often it comes
+  // back, which holds from that week on and leaves earlier weeks as they were.
   api.put("/weeks/:start/staples/:id", (req, res) => {
-    const start = weekStart(req);
+    const start = stapleWeek(req);
     const body = parse(
       z.object({ checked: z.boolean().optional(), skipped: z.boolean().optional(), every: Every.optional(), section: z.enum(SECTIONS).optional() }),
       req.body,
@@ -905,35 +933,39 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     transaction(db, () => {
       const staple = ownStaple(req, req.params.id);
       if (body.section) db.prepare("UPDATE staples SET section = ? WHERE id = ?").run(body.section, staple.id);
-      if (body.every != null && body.every !== staple.every) {
-        db.prepare("UPDATE staples SET every = ?, since = ? WHERE id = ?").run(body.every, start, staple.id);
-      }
-      if (body.checked == null && body.skipped == null) return;
-      if (!staplesOn(req.household, start).some((listed) => listed.id === staple.id)) {
-        throw new HttpError(404, "That staple is not on this week's list.");
-      }
+      if (body.checked == null && body.skipped == null && body.every == null) return;
+      const listed = staplesOn(req.household, start).find((one) => one.id === staple.id);
+      if (!listed) throw new HttpError(404, "That staple is not on this week's list.");
+      if (body.every != null && body.every !== listed.every) setStapleWeek(staple.id, start, "every", body.every);
       if (body.checked != null) setStapleWeek(staple.id, start, "checked", body.checked);
       if (body.skipped != null) setStapleWeek(staple.id, start, "skipped", body.skipped);
     });
     res.json({ ok: true });
   });
 
-  // Removes a staple for good. A week where it was ticked off or put in an
-  // order keeps it as an item added by hand, ticked off or ordered as it was,
-  // as a deleted meal's items to buy are kept (see releaseItems).
-  api.delete("/staples/:id", (req, res) => {
+  // Removes a staple for good, from the week on screen. If it was ticked off
+  // or put in an order that week, that week keeps it as an item added by hand,
+  // ticked off or ordered as it was, as a deleted meal's items to buy are kept
+  // (see releaseItems), unless the week holds as many added items as it may.
+  // No other week lists it any more.
+  api.delete("/weeks/:start/staples/:id", (req, res) => {
+    const start = stapleWeek(req);
     transaction(db, () => {
       const staple = ownStaple(req, req.params.id);
-      const weeks = db.prepare("SELECT week_start, checked, ordered FROM staple_weeks WHERE staple_id = ? AND (checked = 1 OR ordered = 1)").all(staple.id);
-      const count = db.prepare(`SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`);
-      const keep = db.prepare("INSERT INTO grocery_extras (household_id, week_start, name, checked) VALUES (?, ?, ?, ?) RETURNING id");
-      const mark = db.prepare("INSERT OR IGNORE INTO grocery_ordered (household_id, week_start, key) VALUES (?, ?, ?)");
-      for (const week of weeks) {
-        if (count.get(req.household, week.week_start, week.week_start).n >= LIMITS.extrasPerWeek) {
-          throw new HttpError(400, `A week's list holds at most ${LIMITS.extrasPerWeek} added items.`);
+      const week = db
+        .prepare(`SELECT max(checked) AS checked, max(ordered) AS ordered FROM staple_weeks WHERE staple_id = ? AND ${NEAR_WEEK}`)
+        .get(staple.id, start, start);
+      if (week.checked === 1 || week.ordered === 1) {
+        // Hidden items count too: they are kept, and show again.
+        const added = db.prepare(`SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`).get(req.household, start, start).n;
+        if (added < LIMITS.extrasPerWeek) {
+          const extra = db
+            .prepare("INSERT INTO grocery_extras (household_id, week_start, name, checked) VALUES (?, ?, ?, ?) RETURNING id")
+            .get(req.household, start, staple.name, week.checked);
+          if (week.ordered === 1) {
+            db.prepare("INSERT OR IGNORE INTO grocery_ordered (household_id, week_start, key) VALUES (?, ?, ?)").run(req.household, start, `extra:${extra.id}`);
+          }
         }
-        const extra = keep.get(req.household, week.week_start, ingredientLabel(staple).slice(0, 120), week.checked);
-        if (week.ordered === 1) mark.run(req.household, week.week_start, `extra:${extra.id}`);
       }
       db.prepare("DELETE FROM staples WHERE id = ?").run(staple.id);
     });
@@ -1355,10 +1387,13 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     const start = weekStart(req);
     const body = parse(z.object({ keys: z.array(z.string().min(1).max(200)).min(1).max(LIMITS.ticksPerWeek), placed: z.boolean() }), req.body);
     transaction(db, () => {
-      // A staple's mark is kept with the staple; any other line's in grocery_ordered.
+      // A staple's mark is kept with the staple, against one of the household's
+      // weeks as they start now (see stapleWeek); any other line's in grocery_ordered.
       const stapleOf = (key) => {
         const id = /^staple:(\d+)$/.exec(key)?.[1];
-        return id && db.prepare("SELECT id FROM staples WHERE id = ? AND household_id = ?").get(Number(id), req.household);
+        const staple = id && db.prepare("SELECT id FROM staples WHERE id = ? AND household_id = ?").get(Number(id), req.household);
+        if (staple && !startsWeek(req.household, start)) throw new HttpError(400, NOT_A_WEEK);
+        return staple;
       };
       if (!body.placed) {
         const remove = db.prepare(`DELETE FROM grocery_ordered WHERE household_id = ? AND ${NEAR_WEEK} AND key = ?`);

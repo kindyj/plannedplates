@@ -130,15 +130,14 @@ export default function GroceriesScreen() {
   }
 
   async function removeStaple(staple: Staple) {
-    const label = formatIngredient(staple);
-    const sure = await confirm(`Stop buying ${label}?`, 'It no longer comes back on the list. A week where it was ticked off or ordered keeps it.', 'Remove');
+    const sure = await confirm(`Stop buying ${staple.name}?`, 'It no longer comes back on the list. This week keeps it if it was ticked off or ordered.', 'Remove');
     if (!sure) return;
     setOpen(null);
     discard();
     setData((list) => list && { ...list, staples: list.staples.filter((s) => s.id !== staple.id) });
     saving.current += 1;
     try {
-      await api('DELETE', `/staples/${staple.id}`);
+      await api('DELETE', `/weeks/${week}/staples/${staple.id}`);
     } catch (err) {
       setProblem((err as Error).message);
     }

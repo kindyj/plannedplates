@@ -2,7 +2,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Button, Check, Chip, Label, styles as ui } from '@/components/ui';
 import { useTheme } from '@/hooks/use-theme';
-import { formatIngredient, SECTIONS, type Every, type Staple } from '@/lib/api';
+import { SECTIONS, type Every, type Staple } from '@/lib/api';
 
 const RHYTHMS: { every: Every; label: string }[] = [
   { every: 1, label: 'Every week' },
@@ -48,7 +48,7 @@ type StapleRowProps = {
 // often it comes back, its section, skipping it this week and removing it.
 export function StapleRow({ staple, open, onOpen, onChange, onRemove }: StapleRowProps) {
   const theme = useTheme();
-  const label = formatIngredient(staple);
+  const label = staple.name;
   const rhythm = RHYTHMS.find((r) => r.every === staple.every)?.label;
   return (
     <View style={ui.stack}>
