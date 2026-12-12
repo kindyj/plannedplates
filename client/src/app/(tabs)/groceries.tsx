@@ -130,7 +130,7 @@ export default function GroceriesScreen() {
   }
 
   async function removeStaple(staple: Staple) {
-    const sure = await confirm(`Stop buying ${staple.name}?`, 'It no longer comes back on the list. This week keeps it if it was ticked off or ordered.', 'Remove');
+    const sure = await confirm(`Stop buying ${staple.name}?`, 'It comes off every week, earlier ones too. The week on screen keeps it if it was ticked off or ordered there.', 'Remove');
     if (!sure) return;
     setOpen(null);
     discard();
