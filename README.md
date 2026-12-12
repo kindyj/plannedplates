@@ -25,7 +25,7 @@ Needs Node 22.13 or later.
 npm install
 cd client && npm install && cd ..
 cp .env.example .env        # fake email and fake suggestions, no keys needed
-npm run build:web           # exports the app to client/dist
+npm run build:web           # exports the app to client/dist, with the landing page, privacy policy and terms as HTML
 npm start                   # http://localhost:3000
 ```
 

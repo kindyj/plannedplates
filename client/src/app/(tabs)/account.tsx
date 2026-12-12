@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { View } from 'react-native';
 
+import { SiteLinks } from '@/components/document';
 import { Body, Button, Card, Chip, confirm, Field, Heading, Label, Notice, Screen, styles as ui } from '@/components/ui';
 import { HouseholdCard } from '@/components/household';
 import { api } from '@/lib/api';
@@ -123,6 +124,7 @@ export default function AccountScreen() {
         )}
       </Card>
       <Notice text={problem} danger />
+      <SiteLinks />
     </Screen>
   );
 }

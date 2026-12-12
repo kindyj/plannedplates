@@ -12,7 +12,7 @@
     "start": "node --env-file-if-exists=.env server/index.js",
     "dev": "node --env-file-if-exists=.env --watch server/index.js",
     "test": "node --test \"test/*.test.js\"",
-    "build:web": "cd client && npx expo export --platform web"
+    "build:web": "cd client && npx expo export --platform web && node ../scripts/prerender.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",

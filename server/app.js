@@ -44,6 +44,10 @@ export const LIMITS = {
   titlesLookedBack: 1000,
 };
 
+// The pages the website's export holds as HTML with their text in it, by
+// address, as scripts/pages.js writes them into its pages folder.
+const PAGES = new Map([["/", "home.html"], ["/privacy", "privacy.html"], ["/terms", "terms.html"]]);
+
 const VERIFY_HOURS = 48;
 const RESET_HOURS = 1;
 const MINUTES_15 = 15 * 60 * 1000;
@@ -1537,13 +1541,19 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   app.use("/api", api);
 
   // The website is the exported Expo app: one page that routes in the browser.
+  // The landing page, the privacy policy and the terms are also in the export
+  // as that page with their text already in it (scripts/pages.js), so they
+  // can be read without running the app; the app starts over them as usual.
   if (webDir && existsSync(join(webDir, "index.html"))) {
     app.use(express.static(webDir, { maxAge: "1h", index: false }));
     app.get("/{*path}", (req, res) => {
       // A file that is not there is missing, not a screen of the app.
       if (/\.[a-z0-9]{2,5}$/i.test(req.path)) return res.status(404).type("text").send("Not found.");
       res.set("Cache-Control", "no-cache");
-      res.sendFile(join(webDir, "index.html"));
+      // "/privacy/" is the same page as "/privacy".
+      const path = req.path.replace(/(.)\/+$/, "$1");
+      const page = PAGES.has(path) && join(webDir, "pages", PAGES.get(path));
+      res.sendFile(page && existsSync(page) ? page : join(webDir, "index.html"));
     });
   }
 

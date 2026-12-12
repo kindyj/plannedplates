@@ -14,13 +14,14 @@ Weekly meal planner for phones: a week's plan, a recipe library, a grocery list 
 
 - `server/index.js` reads the environment and starts the server. `server/app.js` holds every route and `LIMITS`. `server/db.js` is the schema. `server/auth.js` is password hashing and tokens. `server/throttle.js` slows password guessing. `server/ingredients.js` reads typed ingredient lines and builds the grocery list; it touches neither the clock nor the database. `server/batches.js` splits a week's list into orders that each reach the delivery minimum; it too touches neither the clock nor the database. `server/suggest.js` is the only file that talks to Claude (meal suggestions on Opus, price estimates on Haiku). `server/mail.js` is the only file that talks to Resend. `server/dates.js` is date arithmetic.
 - `client/src/app/` holds the screens (Expo Router: one file per route). `(tabs)/` holds the four tabs. `client/src/lib/api.ts` is the only place the app calls the server. `client/src/lib/session.tsx` holds who is signed in and the week on screen. `client/src/components/ui.tsx` holds the shared controls. `client/src/app/invite.tsx` is the screen an invitation link opens.
+- The landing page, privacy policy and terms are written once, in `client/src/content/` (`site.json` holds the contact address and the other facts both documents share). The app shows them through `client/src/components/landing.tsx` and `document.tsx`; signed out, `/` is the landing page (`(tabs)/_layout.tsx`). `scripts/pages.js` writes the same text as HTML into `client/dist/pages/` after the export, and `PAGES` in `server/app.js` serves it at `/`, `/privacy` and `/terms`, so a search engine reads it without running the app. A change to what the app or server keeps, sends or sets in the browser is a change to `privacy.json`.
 - `docs/hosting.md` is how the site is hosted and deployed (Azure behind Cloudflare). Read it before touching Azure, DNS, an app setting or a deploy. `scripts/deploy.sh` deploys; `scripts/set-key.ps1` puts an API key on the host; `azure/origin-access.json` is the rule that only Cloudflare reaches the app.
 - `test/api.test.js` drives the real HTTP API against an in-memory database with email and Claude replaced by stand-ins.
 
 ## Commands
 
 - `npm test` runs the server tests (about 5 seconds; every sign-up hashes a password at the real cost).
-- `npm run build:web` exports the client to `client/dist`, which `npm start` serves. The server reads `client/dist` from disk, so rebuild after a client change.
+- `npm run build:web` exports the client to `client/dist` and then runs `scripts/prerender.js`, which `npm start` serves. The server reads `client/dist` from disk, so rebuild after a client change. A bare `npx expo export` leaves out the HTML pages, and `/` then serves the app's empty page.
 - `npm start` runs on port 3000 and reads `.env` if present. `.env.example` lists every setting.
 - In `client/`: `npx tsc --noEmit` and `npx expo lint`. Both must be clean before a change is done.
 

@@ -36,3 +36,4 @@ jobs:
       - run: npx tsc --noEmit
       - run: npx expo lint
       - run: npx expo export --platform web
+      - run: node ../scripts/prerender.js
