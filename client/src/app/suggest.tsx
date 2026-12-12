@@ -1,11 +1,13 @@
 import { useCallback, useState } from 'react';
-import { View } from 'react-native';
+import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Body, Button, Card, Chip, Field, Label, Notice, Screen, styles as ui } from '@/components/ui';
 import { useLoad } from '@/hooks/use-load';
-import { api, formatIngredient, SLOTS, type Entry, type Idea, type IdeasFrom, type Slot } from '@/lib/api';
+import { useTheme } from '@/hooks/use-theme';
+import { api, formatIngredient, SLOTS, type Complexity, type Entry, type Idea, type IdeasFrom, type Slot } from '@/lib/api';
 import { dayName, today, weekDates, weekLabel } from '@/lib/dates';
 import { leave } from '@/lib/nav';
+import { MOST_PHOTOS, pickPhotos, type Photo } from '@/lib/photos';
 import { useSession } from '@/lib/session';
 
 // Where the person put an idea. An idea with no day is left out.
@@ -13,16 +15,47 @@ type Place = { date: string | null; slot: Slot };
 // The ideas on screen, what they were asked from, and the days they can go on.
 type Shortlist = { from: IdeasFrom; ideas: Idea[]; days: string[] };
 
+// The most the list of what is on hand holds, as the server allows.
+const ON_HAND_CHARS = 2000;
+
 const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
+// The list with the items read from photos added on lines of their own,
+// leaving out any already on it, as far as the list has room.
+function withItems(list: string, items: string[]) {
+  const lines = list.split('\n').filter((line) => line.trim());
+  const have = new Set(lines.map((line) => line.trim().toLowerCase()));
+  let text = lines.join('\n');
+  let full = false;
+  for (const item of items) {
+    if (have.has(item.toLowerCase())) continue;
+    const next = text ? `${text}\n${item}` : item;
+    if (next.length > ON_HAND_CHARS) {
+      full = true;
+      break;
+    }
+    text = next;
+    have.add(item.toLowerCase());
+  }
+  return { text, full };
+}
+
 export default function SuggestScreen() {
+  const theme = useTheme();
   const { week, weekStartsOn, user } = useSession();
   const [from, setFrom] = useState<IdeasFrom>('on_hand');
   const [onHand, setOnHand] = useState('');
+  const [complexity, setComplexity] = useState<Complexity>('any');
+  // Photos chosen and not yet read. They are dropped once read.
+  const [photos, setPhotos] = useState<Photo[]>([]);
+  // What came of choosing or reading photos, shown beside them.
+  const [photoNote, setPhotoNote] = useState<{ text: string; danger?: boolean } | null>(null);
   const [tastes, setTastes] = useState('');
   const [shortlist, setShortlist] = useState<Shortlist | null>(null);
   const [places, setPlaces] = useState<Place[]>([]);
   const [busy, setBusy] = useState(false);
+  // What is being done with photos: getting them ready, or reading them.
+  const [photoWork, setPhotoWork] = useState<'preparing' | 'reading' | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const { data } = useLoad(useCallback(() => api<{ entries: Entry[] }>('GET', `/weeks/${week}`), [week]));
 
@@ -40,7 +73,7 @@ export default function SuggestScreen() {
     try {
       const { ideas } =
         from === 'on_hand'
-          ? await api<{ ideas: Idea[] }>('POST', `/weeks/${week}/suggest`, { on_hand: onHand })
+          ? await api<{ ideas: Idea[] }>('POST', `/weeks/${week}/suggest`, { on_hand: onHand, complexity })
           : await api<{ ideas: Idea[] }>('POST', `/weeks/${week}/suggest/dinners`, { tastes, today: now });
       setShortlist({ from, ideas, days: from === 'on_hand' ? weekDates(week) : open });
       setPlaces(ideas.map(() => ({ date: null, slot: 'dinner' })));
@@ -53,6 +86,41 @@ export default function SuggestScreen() {
   function choose(next: IdeasFrom) {
     setFrom(next);
     setProblem(null);
+  }
+
+  async function addPhotos(source: 'library' | 'camera') {
+    setPhotoNote(null);
+    setPhotoWork('preparing');
+    try {
+      const picked = await pickPhotos(source, MOST_PHOTOS - photos.length);
+      setPhotos([...photos, ...picked.photos]);
+      if (picked.more) setPhotoNote({ text: `Only ${MOST_PHOTOS} photos are read at a time; the rest were left out.` });
+    } catch (err) {
+      setPhotoNote({ text: (err as Error).message, danger: true });
+    }
+    setPhotoWork(null);
+  }
+
+  // Step one: the photos are read into the list, for the person to check
+  // before asking for meals. The photos are dropped once read.
+  async function readPhotos() {
+    setPhotoNote(null);
+    setPhotoWork('reading');
+    try {
+      const { items } = await api<{ items: string[] }>('POST', '/on-hand/photos', { photos: photos.map((photo) => photo.data) });
+      const { text, full } = withItems(onHand, items);
+      setOnHand(text);
+      setPhotos([]);
+      setPhotoNote({
+        text:
+          items.length === 0
+            ? 'No food was found in those photos. Type what you have, or try closer photos.'
+            : `${full ? 'The list is full, so some items were left off. ' : ''}Check the list: fix anything misread and add what the photos missed.`,
+      });
+    } catch (err) {
+      setPhotoNote({ text: (err as Error).message, danger: true });
+    }
+    setPhotoWork(null);
   }
 
   if (shortlist) {
@@ -157,16 +225,68 @@ export default function SuggestScreen() {
       </View>
       {from === 'on_hand' ? (
         <>
-          <Body muted>List the food you already have. You get back only the meals it can make, your own recipes first where they fit, with what each would still need.</Body>
+          <Body muted>
+            List the food you already have, or add photos of it. You get back only the meals it can make, your own recipes first where they fit, with what each
+            would still need.
+          </Body>
+          <Label>Photos</Label>
+          <Body muted>
+            Close-ups of one food or a few read best. They are read into the list below for you to check, then dropped. Reading them uses one of today&apos;s
+            suggestions.
+          </Body>
+          {photos.length > 0 && (
+            <View style={ui.wrap}>
+              {photos.map((photo, i) => (
+                <View key={i} style={local.thumb}>
+                  <Image source={{ uri: photo.uri }} style={local.image} accessibilityLabel={`Photo ${i + 1}`} />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Remove photo ${i + 1}`}
+                    onPress={() => setPhotos(photos.filter((_, n) => n !== i))}
+                    style={{ ...local.remove, backgroundColor: theme.card, borderColor: theme.line }}>
+                    <Text style={{ ...local.removeText, color: theme.text }}>×</Text>
+                  </Pressable>
+                </View>
+              ))}
+            </View>
+          )}
+          <View style={ui.row}>
+            <Button
+              title="Add photos"
+              kind="quiet"
+              style={ui.grow}
+              busy={photoWork === 'preparing'}
+              disabled={photoWork != null || photos.length >= MOST_PHOTOS}
+              onPress={() => addPhotos('library')}
+            />
+            <Button title="Take a photo" kind="quiet" style={ui.grow} disabled={photoWork != null || photos.length >= MOST_PHOTOS} onPress={() => addPhotos('camera')} />
+          </View>
+          {photos.length > 0 && (
+            <Button
+              title={`Read ${count(photos.length, 'photo')}`}
+              busy={photoWork === 'reading'}
+              disabled={photoWork != null || !user?.email_verified}
+              onPress={readPhotos}
+            />
+          )}
+          {photoWork === 'reading' && <Body muted>Reading the photos. This can take a little while.</Body>}
+          <Notice text={photoNote?.text ?? null} danger={photoNote?.danger} />
           <Field
             label="What do you have?"
             placeholder={'Frozen pizza\nChicken thighs, rice\nHalf a bag of spinach'}
             value={onHand}
             onChangeText={setOnHand}
-            maxLength={2000}
+            maxLength={ON_HAND_CHARS}
             multiline
-            autoFocus
           />
+          <Label>How much work?</Label>
+          <View style={ui.wrap}>
+            <Chip title="Simple" selected={complexity === 'simple'} onPress={() => setComplexity('simple')} />
+            <Chip title="Any" selected={complexity === 'any'} onPress={() => setComplexity('any')} />
+          </View>
+          <Body muted>
+            {complexity === 'simple' ? 'Meals of about 30 minutes, in a few steps, with common techniques.' : 'Meals that take as long as they take.'}
+          </Body>
         </>
       ) : (
         <>
@@ -188,7 +308,15 @@ export default function SuggestScreen() {
       {!user?.email_verified && <Notice text="Confirm your email address first (see the Account tab)." />}
       <Notice text={problem} danger />
       {from === 'on_hand' ? (
-        <Button title="What can I make?" busy={busy} disabled={!onHand.trim() || !user?.email_verified} onPress={suggest} />
+        <>
+          {photos.length > 0 && <Body muted>Read the photos first, or remove them, to ask from the list.</Body>}
+          <Button
+            title="What can I make?"
+            busy={busy}
+            disabled={!onHand.trim() || !user?.email_verified || photos.length > 0 || photoWork != null}
+            onPress={suggest}
+          />
+        </>
       ) : (
         <Button
           title={open.length > 0 ? `Suggest ${count(open.length, 'dinner')}` : 'Suggest dinners'}
@@ -201,3 +329,20 @@ export default function SuggestScreen() {
     </Screen>
   );
 }
+
+const local = StyleSheet.create({
+  thumb: { width: 72, height: 72 },
+  image: { width: 72, height: 72, borderRadius: 10 },
+  remove: {
+    position: 'absolute',
+    top: -8,
+    right: -8,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  removeText: { fontSize: 18, lineHeight: 20, fontWeight: '600' },
+});

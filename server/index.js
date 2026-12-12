@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { createApp } from "./app.js";
 import { openDb } from "./db.js";
 import { createMailer } from "./mail.js";
-import { createPricer, createSuggester } from "./suggest.js";
+import { createPhotoReader, createPricer, createSuggester, tidyItems } from "./suggest.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const env = process.env;
@@ -90,6 +90,17 @@ const fakeSuggest = async (input) => ({
   usage: { input_tokens: 0, output_tokens: 0 },
 });
 
+// Canned readings of photos: one of these items for each photo, whatever it shows.
+const CANNED_ITEMS = ["2 onions", "about 1 lb chicken thighs", "a bag of rice", "half a head of broccoli", "a dozen eggs", "a block of cheddar"];
+const fakeReadPhotos = async ({ photos, most, room }) => ({
+  items: tidyItems(
+    photos.map((_, i) => CANNED_ITEMS[i % CANNED_ITEMS.length]),
+    most,
+    room,
+  ),
+  usage: { input_tokens: 0, output_tokens: 0 },
+});
+
 // Canned prices: every item costs $6, and anything with "paper", "soap" or "water" in its name is a household item.
 const fakePrice = async ({ items }) => ({
   items: items.map((label) => ({ price: 6, kind: /paper|soap|water/i.test(label) ? "household" : "food" })),
@@ -97,12 +108,15 @@ const fakePrice = async ({ items }) => ({
 });
 
 let suggest = null;
+let readPhotos = null;
 let price = null;
 if (env.FAKE_AI === "1") {
   suggest = fakeSuggest;
+  readPhotos = fakeReadPhotos;
   price = fakePrice;
 } else if (env.ANTHROPIC_API_KEY) {
   suggest = createSuggester();
+  readPhotos = createPhotoReader();
   price = createPricer();
 }
 
@@ -110,6 +124,7 @@ const app = createApp({
   db,
   mailer,
   suggest,
+  readPhotos,
   price,
   publicUrl,
   webDir: join(root, "client", "dist"),
