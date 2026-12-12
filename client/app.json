@@ -34,7 +34,15 @@
           "imageWidth": 76
         }
       ],
-      "expo-secure-store"
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "PlannedPlates reads the food in the photos you choose, to suggest meals you can make.",
+          "cameraPermission": "PlannedPlates reads the food in the photos you take, to suggest meals you can make.",
+          "microphonePermission": false
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true,

@@ -65,6 +65,9 @@ export type Orders = {
 // What meal ideas are asked from: the food on hand, or a line of tastes for
 // the dinners not yet planned.
 export type IdeasFrom = 'on_hand' | 'tastes';
+// How much work a meal from what is on hand may be: simple is about 30
+// minutes, a few steps and common techniques.
+export type Complexity = 'simple' | 'any';
 // A suggested meal. It has no day or meal of the day until the person places
 // it. Nothing is on hand for one suggested from tastes.
 export type Idea = {

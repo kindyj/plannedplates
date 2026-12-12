@@ -7,6 +7,7 @@ import { addDays, daysBetween, isDate, weekDates, weekdayName, weekStartOf } fro
 import { transaction } from "./db.js";
 import { buildGroceryList, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, SECTIONS } from "./ingredients.js";
 import { buildOrders, factKey, mergeLines } from "./batches.js";
+import { photoFacts } from "./photos.js";
 import { AiError, SLOTS } from "./suggest.js";
 import { createThrottle } from "./throttle.js";
 
@@ -42,7 +43,27 @@ export const LIMITS = {
   ingredientsLookedBack: 5000,
   // How many of a household's newest typed meals are searched for names to offer again.
   titlesLookedBack: 1000,
+  // The list of what is on hand that meals are suggested from, in characters.
+  onHandChars: 2000,
+  // Photos of food read into that list: how many one request carries, the
+  // most bytes one photo and all of them together may come to, the longest
+  // side of a photo in pixels, and the kinds of image read. The app shrinks
+  // each photo to fit before sending it.
+  photosPerRequest: 10,
+  photoBytes: 1_000_000,
+  photoRequestBytes: 4_000_000,
+  photoSide: 1600,
+  photoTypes: ["image/jpeg", "image/png"],
+  // The most items one reading of photos returns.
+  photoItems: 40,
 };
+
+// Photos arrive in base64 inside JSON, far past the size every other request
+// is held to. Their route reads its own body, after the session, the email
+// and the day's count are checked; the small room for JSON overhead is enough
+// for the list's brackets, quotes and commas.
+const PHOTOS_PATH = "/on-hand/photos";
+const PHOTOS_BODY_BYTES = Math.ceil(LIMITS.photoRequestBytes / 3) * 4 + 4 * LIMITS.photosPerRequest + 1024;
 
 const VERIFY_HOURS = 48;
 const RESET_HOURS = 1;
@@ -135,7 +156,7 @@ export const TITLES_SQL = `SELECT title, role FROM (
   ) GROUP BY lower(title), role ORDER BY max(id) DESC LIMIT 200`;
 const entryOut = (row) => row && { ...row, have: row.have === 1 };
 
-export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsOrigin, visitorHeader, now = Date.now }) {
+export function createApp({ db, mailer, suggest, readPhotos, price, publicUrl, webDir, corsOrigin, visitorHeader, now = Date.now }) {
   const app = express();
   app.disable("x-powered-by");
 
@@ -158,7 +179,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   });
 
   const api = express.Router();
-  api.use(express.json({ limit: "64kb" }));
+  api.use(express.json({ limit: "64kb", type: (req) => req.path !== PHOTOS_PATH && Boolean(req.is("application/json")) }));
   api.use((req, res, next) => {
     res.set("Cache-Control", "no-store");
     next();
@@ -1152,15 +1173,21 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   function countAiCall(user, purpose, cap, refusal) {
     const utcDay = utcDayNow();
     return transaction(db, () => {
-      const byHousehold = db
-        .prepare("SELECT count(*) AS n FROM ai_calls WHERE household_id = ? AND utc_day = ? AND purpose = ?")
-        .get(user.household_id, utcDay, purpose).n;
-      const byPerson = db.prepare("SELECT count(*) AS n FROM ai_calls WHERE user_id = ? AND utc_day = ? AND purpose = ?").get(user.id, utcDay, purpose).n;
-      if (Math.max(byHousehold, byPerson) >= cap) throw new HttpError(429, refusal);
+      if (aiCallsMade(user, purpose, utcDay) >= cap) throw new HttpError(429, refusal);
       return db
         .prepare("INSERT INTO ai_calls (household_id, user_id, utc_day, purpose) VALUES (?, ?, ?, ?) RETURNING id, user_id")
         .get(user.household_id, user.id, utcDay, purpose);
     });
+  }
+
+  // The calls for `purpose` made on the UTC day by the person or by their
+  // household, whichever is more.
+  function aiCallsMade(user, purpose, utcDay) {
+    const byHousehold = db
+      .prepare("SELECT count(*) AS n FROM ai_calls WHERE household_id = ? AND utc_day = ? AND purpose = ?")
+      .get(user.household_id, utcDay, purpose).n;
+    const byPerson = db.prepare("SELECT count(*) AS n FROM ai_calls WHERE user_id = ? AND utc_day = ? AND purpose = ?").get(user.id, utcDay, purpose).n;
+    return Math.max(byHousehold, byPerson);
   }
 
   // Written to the call as it was counted: the row for this person, not yet filled in.
@@ -1221,18 +1248,67 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     return [...own.values(), ...fresh];
   }
 
-  // Both ways of suggesting meals share one daily cap.
-  const countSuggestion = (user) =>
-    countAiCall(user, "suggest", LIMITS.aiCallsPerDay, `You have used today's ${LIMITS.aiCallsPerDay} meal suggestions. More tomorrow.`);
+  // Both ways of suggesting meals, and reading photos of what is on hand, share
+  // one daily cap.
+  const SUGGESTIONS_USED = `You have used today's ${LIMITS.aiCallsPerDay} meal suggestions. More tomorrow.`;
+  const countSuggestion = (user) => countAiCall(user, "suggest", LIMITS.aiCallsPerDay, SUGGESTIONS_USED);
 
   function requireSuggestions(req) {
     if (!suggest) throw new HttpError(503, "Meal suggestions are not set up on this server.");
     if (!req.user.email_verified_at) throw new HttpError(403, "Confirm your email address to use meal suggestions.");
   }
 
+  // The photos in a request, each checked to be a JPEG or PNG within the
+  // limits, as the reader takes them. Bytes are counted as decoded.
+  function photosIn(body) {
+    const { photos } = parse(z.object({ photos: z.array(z.string()) }), body);
+    if (photos.length === 0) throw new HttpError(400, "Choose a photo to read.");
+    if (photos.length > LIMITS.photosPerRequest) throw new HttpError(400, `Read at most ${LIMITS.photosPerRequest} photos at a time.`);
+    let total = 0;
+    const read = photos.map((data) => {
+      if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) throw new HttpError(400, "A photo was not sent whole. Try again.");
+      const bytes = Buffer.from(data, "base64");
+      total += bytes.length;
+      if (bytes.length > LIMITS.photoBytes || total > LIMITS.photoRequestBytes) throw new HttpError(400, "A photo is too large to read. Try it again from the app.");
+      const facts = photoFacts(bytes);
+      if (!facts || !LIMITS.photoTypes.includes(facts.type)) throw new HttpError(400, "Only JPEG and PNG photos can be read.");
+      if (Math.max(facts.width, facts.height) > LIMITS.photoSide) throw new HttpError(400, "A photo is too large to read. Try it again from the app.");
+      return { type: facts.type, data };
+    });
+    return read;
+  }
+
+  // Reads photos of food into a list of what is on hand, which the person
+  // corrects before asking for meals from it. The photos are read in memory
+  // for this request and kept nowhere. A reading is one of the day's
+  // suggestions; a request refused for its photos is not counted.
+  api.post(
+    PHOTOS_PATH,
+    (req, res, next) => {
+      if (!readPhotos) throw new HttpError(503, "Reading photos is not set up on this server.");
+      requireSuggestions(req);
+      // Refused before the photos are read in when there are none left today.
+      if (aiCallsMade(req.user, "suggest", utcDayNow()) >= LIMITS.aiCallsPerDay) throw new HttpError(429, SUGGESTIONS_USED);
+      next();
+    },
+    express.json({ limit: PHOTOS_BODY_BYTES }),
+    async (req, res) => {
+      const photos = photosIn(req.body);
+      const call = countSuggestion(req.user);
+      try {
+        const { items, usage } = await readPhotos({ photos, most: LIMITS.photoItems, room: LIMITS.onHandChars });
+        recordUsage(call, usage);
+        res.json({ items });
+      } catch (err) {
+        if (err instanceof AiError) throw new HttpError(502, err.message);
+        throw err;
+      }
+    },
+  );
+
   api.post("/weeks/:start/suggest", async (req, res) => {
     const start = weekStart(req);
-    const body = parse(z.object({ on_hand: text(2000).min(1) }), req.body);
+    const body = parse(z.object({ on_hand: text(LIMITS.onHandChars).min(1), complexity: z.enum(["simple", "any"]).default("any") }), req.body);
     requireSuggestions(req);
 
     const call = countSuggestion(req.user);
@@ -1244,7 +1320,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       .map((r) => r.title);
     const saved = savedUsing(req, body.on_hand);
     try {
-      const { ideas, usage } = await suggest({ onHand: body.on_hand, planned, favorites, saved, most: LIMITS.ideasPerCall });
+      const { ideas, usage } = await suggest({ onHand: body.on_hand, complexity: body.complexity, planned, favorites, saved, most: LIMITS.ideasPerCall });
       recordUsage(call, usage);
       res.json({ ideas: ideasOut(ideas, saved) });
     } catch (err) {
