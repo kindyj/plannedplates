@@ -6,7 +6,7 @@
     {
       "heading": "A week of meals",
       "text": [
-        "Plan breakfasts, lunches, dinners and snacks, and a side with any dinner, on a week that starts on the day you choose. Copy last week in one tap.",
+        "Plan breakfasts, lunches, dinners and snacks, and a side with any dinner, on a week that starts on the day you choose. Copy the meals of the week before into the one you are planning.",
         "Meals you typed before are offered again, and any of them can become a recipe. Mark a meal “Have it” when you already have what it needs: it stays on the plan and off the grocery list."
       ],
       "images": [{ "src": "/screenshots/plan.png", "alt": "A week’s plan, with a card for each day and its meals" }]
@@ -23,7 +23,7 @@
       "heading": "One grocery list, split into orders",
       "text": [
         "The week’s recipes are added up into one list, grouped by store section, to tick off as you shop. Add anything else by hand.",
-        "Orders splits the list into orders that each reach your store’s free-delivery minimum as far as the list allows, with fresh food bought for the days it is needed, and says when one falls short. Prices start as estimates and you can put in what you actually pay. Mark an order as ordered and it moves out of the way."
+        "Orders splits the list into orders that each reach your store’s free-delivery minimum as far as the list allows, with fresh food bought for the days it is needed, and says when one falls short. Prices are estimates you ask for, or what you put in yourself. Mark an order as ordered and it moves out of the way."
       ],
       "images": [
         { "src": "/screenshots/groceries.png", "alt": "The week’s grocery list, grouped by store section" },

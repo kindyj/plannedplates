@@ -96,13 +96,14 @@ export function Document({ doc }: { doc: Doc }) {
 }
 
 // The links at the foot of the landing page, the documents, sign-in and the
-// Account tab.
+// Account tab. The first goes back to the tabs screen when it is in the
+// stack, rather than adding a second copy of it.
 export function SiteLinks() {
   const theme = useTheme();
   const link = { color: theme.accent };
   return (
     <Text style={[styles.links, { color: theme.muted }]}>
-      <Link href="/" style={link}>
+      <Link href="/" dismissTo style={link}>
         PlannedPlates
       </Link>
       {'  ·  '}

@@ -9,7 +9,7 @@
     {
       "list": [
         "Your email address and a password, when you create an account. The password is stored only as a salted hash, never as you typed it.",
-        "What you put into the app: your recipes (their names, ingredients, steps and notes, and which are favorites), the meals on your plan, your grocery lists with what you tick off, add, buy again or mark as ordered, the prices and food-or-household marks you set, and your household’s settings (the day your week starts and your delivery minimum).",
+        "What you put into the app: your recipes (their names, servings, ingredients, steps and notes, and which are favorites), the meals on your plan with any note on them, your grocery lists with what you tick off, add, buy again or mark as ordered, the prices and food-or-household marks you set, and your household’s settings (the day your week starts and your delivery minimum).",
         "The email addresses of people you invite to share your household."
       ]
     },
@@ -20,7 +20,7 @@
       "list": [
         "When your account was created, when your email address was confirmed, and when you joined your household.",
         "Estimated prices for the items on your lists, and whether each is food or a household item, when you ask for estimates.",
-        "A record of each request for meal ideas or price estimates: the household and the account that made it, the day, which of the two it was, and how much of the AI service it used. The daily limits count these requests. The record is kept until the household it belongs to is deleted.",
+        "A record of each request for meal ideas or price estimates: the household and the account that made it, the day, which of the two it was, and how much of the AI service it used. The daily limits count these requests. The record is kept until the household is deleted; requests made in it that day by people who still have an account then move with them to the household they are in now.",
         "Your sign-ins. When you sign in, your device is given a random sign-in token; PlannedPlates keeps only a hash of it and when it expires. A sign-in lasts 60 days unless you sign out first. Resetting your password signs out every device.",
         "The links in our emails work the same way: only a hash of each link’s code is kept, and a link stops working once it is used or expires."
       ]
@@ -51,22 +51,22 @@
         "Estimate prices: the names and amounts of the items on that week’s list that are still missing a price or a food-or-household mark."
       ]
     },
-    { "p": "Your email address and other account details are never sent. PlannedPlates does not save what you type to ask for ideas; the ideas you add to your plan are saved as recipes and planned meals. Anthropic handles what it receives under its own terms and privacy policy." },
+    { "p": "Your email address and other account details are never sent. PlannedPlates does not save what you type to ask for ideas. An idea you add to your plan is saved as a planned meal, and as a recipe unless it is one of yours already; for “What can I make?”, what it still needs is also added to that week’s grocery list. Anthropic handles what it receives under its own terms and privacy policy." },
 
     { "h": "Sharing a household" },
     {
       "list": [
         "Everyone in a household sees and can change the same plan, recipes, grocery lists, prices and settings. Each member also sees the others’ email addresses, and the addresses of people invited who have not joined yet.",
-        "When you join a household, what you had before is left behind. If nobody else shared it, it is deleted.",
+        "When you join a household, the recipes, plans, lists, prices and settings you had before are left behind. If nobody else shared them, they are deleted.",
         "When you leave a household, or the member who has been in it longest removes you, you start again in a new, empty household. The recipes, plans and lists stay with the others."
       ]
     },
 
     { "h": "How long it is kept, and deleting it" },
-    { "p": "What you put into the app is kept until you delete it in the app, or until your household is deleted. A recipe, a planned meal or an item you added to a list is deleted from the database as soon as you delete it." },
-    { "p": "You can delete your account on the Account tab, with your password. That deletes your email address, your password and your sign-ins at once, with the invitations you sent, and removes your address from invitations sent to you. If nobody else shares your household, everything in it is deleted too: recipes, plans, lists, prices, settings and its record of requests for ideas and estimates. If others share it, those stay with them, because they are theirs as well. Requests for ideas or estimates that you made in a household that still exists, this one or an earlier one, stay in its record, no longer linked to your account." },
+    { "p": "What you put into the app is kept until you delete it in the app, or until your household is deleted. A recipe, a planned meal or an item you added to a list is removed from your account, and no longer shown or used, as soon as you delete it." },
+    { "p": "You can delete your account on the Account tab, with your password. Your email address, your password, your sign-ins and the invitations you sent are then removed and no longer used, and your address is removed from invitations sent to you. If nobody else shares your household, its recipes, plans, lists, prices and settings are deleted too. If others share it, those stay with them, because they are theirs as well. Requests for ideas or estimates that you made in a household that still exists, this one or an earlier one, stay in its record, no longer linked to your account." },
     { "p": "An invitation is deleted once it has been accepted, withdrawn or has expired (after 7 days) and is at least a day old. The deletion happens the next time PlannedPlates tidies invitations, which it does when it starts and whenever invitations are viewed or sent." },
-    { "p": "Deleted information can remain in backups for up to [BACKUP RETENTION PERIOD]." },
+    { "p": "Copies of deleted information can remain in backups for up to [BACKUP RETENTION PERIOD]." },
 
     { "h": "Children" },
     { "p": "PlannedPlates is not meant for children under [MINIMUM AGE], and they should not create an account." },

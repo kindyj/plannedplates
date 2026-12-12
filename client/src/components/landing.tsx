@@ -64,11 +64,15 @@ export function Landing() {
   );
 }
 
+// Sign-in takes the landing page's place rather than going on top of it. The
+// landing page is the tabs screen, and signing in replaces sign-in with the
+// tabs (redirectTo in app/_layout.tsx), so a landing page left underneath
+// would stay in the stack as a second copy of the tabs.
 function WayIn() {
   return (
     <View style={styles.buttons}>
-      <Button title="Sign up" onPress={() => router.push({ pathname: '/sign-in', params: { create: '1' } })} />
-      <Button title="Sign in" kind="quiet" onPress={() => router.push('/sign-in')} />
+      <Button title="Sign up" onPress={() => router.replace({ pathname: '/sign-in', params: { create: '1' } })} />
+      <Button title="Sign in" kind="quiet" onPress={() => router.replace('/sign-in')} />
     </View>
   );
 }

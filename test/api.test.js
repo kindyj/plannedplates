@@ -1130,6 +1130,7 @@ test("the landing page, privacy policy and terms are served as HTML with their t
       assert.ok(html.includes('<script src="/_expo/static/js/web/entry-1.js" defer></script>'), "the app starts over the page");
       assert.ok(html.includes('<a href="/privacy">Privacy policy</a>') && html.includes('<a href="/terms">Terms of use</a>'));
     }
+    for (const path of ["/privacy", "/terms"]) assert.equal(await page(`${path}/`), await page(path), `${path}/ is the same page`);
     assert.equal(await page("/recipes"), shell, "any other screen is the app's own page");
   } finally {
     await new Promise((resolve) => web.close(resolve));
