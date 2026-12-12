@@ -20,7 +20,7 @@
       "list": [
         "When your account was created, when your email address was confirmed, and when you joined your household.",
         "Estimated prices for the items on your lists, and whether each is food or a household item, when you ask for estimates.",
-        "A record of each request for meal ideas or price estimates: the day, which of the two it was, and how much of the AI service it used. It is used to apply the daily limits.",
+        "A record of each request for meal ideas or price estimates: the household and the account that made it, the day, which of the two it was, and how much of the AI service it used. The daily limits count these requests. The record is kept until the household it belongs to is deleted.",
         "Your sign-ins. When you sign in, your device is given a random sign-in token; PlannedPlates keeps only a hash of it and when it expires. A sign-in lasts 60 days unless you sign out first. Resetting your password signs out every device.",
         "The links in our emails work the same way: only a hash of each link’s code is kept, and a link stops working once it is used or expires."
       ]
@@ -63,8 +63,8 @@
     },
 
     { "h": "How long it is kept, and deleting it" },
-    { "p": "What you save is kept until you delete it or delete your account. When you delete something in the app, such as a recipe or a planned meal, it is deleted from the database straight away." },
-    { "p": "You can delete your account on the Account tab, with your password. That deletes your email address, your password and your sign-ins at once, with the invitations you sent, and removes your address from invitations sent to you. If nobody else shares your household, everything in it is deleted too: recipes, plans, lists, prices, settings and its record of requests for ideas and estimates. If others share it, those stay with them, because they are theirs as well; your requests stay counted in the household’s record without your account." },
+    { "p": "What you put into the app is kept until you delete it in the app, or until your household is deleted. A recipe, a planned meal or an item you added to a list is deleted from the database as soon as you delete it." },
+    { "p": "You can delete your account on the Account tab, with your password. That deletes your email address, your password and your sign-ins at once, with the invitations you sent, and removes your address from invitations sent to you. If nobody else shares your household, everything in it is deleted too: recipes, plans, lists, prices, settings and its record of requests for ideas and estimates. If others share it, those stay with them, because they are theirs as well. Requests for ideas or estimates that you made in a household that still exists, this one or an earlier one, stay in its record, no longer linked to your account." },
     { "p": "An invitation is deleted once it has been accepted, withdrawn or has expired (after 7 days) and is at least a day old. The deletion happens the next time PlannedPlates tidies invitations, which it does when it starts and whenever invitations are viewed or sent." },
     { "p": "Deleted information can remain in backups for up to [BACKUP RETENTION PERIOD]." },
 
@@ -72,7 +72,7 @@
     { "p": "PlannedPlates is not meant for children under [MINIMUM AGE], and they should not create an account." },
 
     { "h": "Your choices" },
-    { "p": "You can see, change and delete everything you have saved, in the app. For any question or request about your information, write to us at the address below." },
+    { "p": "In the app you can see, change and delete your recipes, your plan, the items you add to your lists and your staples, change your household’s settings, withdraw invitations you sent, and delete your account. Prices and food-or-household marks are remembered for each item name. You can see and change them when an item of that name is in a week’s orders, but not delete them: they stay with the household until it is deleted. For any question or request about your information, write to us at the address below." },
 
     { "h": "Changes to this policy" },
     { "p": "When this policy changes, the date at the top changes with it." },

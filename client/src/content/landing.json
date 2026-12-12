@@ -23,7 +23,7 @@
       "heading": "One grocery list, split into orders",
       "text": [
         "The week’s recipes are added up into one list, grouped by store section, to tick off as you shop. Add anything else by hand.",
-        "Orders splits the list into orders that each reach your store’s free-delivery minimum, with fresh food bought for the days it is needed. Prices start as estimates and you can put in what you actually pay. Mark an order as ordered and it moves out of the way."
+        "Orders splits the list into orders that each reach your store’s free-delivery minimum as far as the list allows, with fresh food bought for the days it is needed, and says when one falls short. Prices start as estimates and you can put in what you actually pay. Mark an order as ordered and it moves out of the way."
       ],
       "images": [
         { "src": "/screenshots/groceries.png", "alt": "The week’s grocery list, grouped by store section" },
@@ -33,7 +33,7 @@
     {
       "heading": "What can I make?",
       "text": [
-        "List the food you already have and get back only the meals it can make, your own recipes first where they fit, with what each still needs. Pick a day for one and only what is missing goes on the list.",
+        "List the food you already have and get back the meals it can make, your own recipes first where they fit, with what each still needs. Pick a day for one and only what is missing goes on the list.",
         "Or fill the dinners not yet planned this week from one line about what you like and what you avoid, such as “quick, vegetarian, no mushrooms”. Nothing is planned until you pick a day for an idea.",
         "Ideas come from Claude, Anthropic’s AI, once your email address is confirmed."
       ],
@@ -42,7 +42,7 @@
     {
       "heading": "Staples that come back",
       "text": [
-        "Make anything on the list come back every week, every 2 weeks or every 4 weeks: milk, coffee, paper towels. Tick it off like any item, or skip it for a week."
+        "Make anything you add to the list come back every week, every 2 weeks or every 4 weeks: milk, coffee, paper towels. Tick it off like any item, or skip it for a week."
       ],
       "images": [{ "src": "/screenshots/staples.png", "alt": "A staple on the grocery list with how often it comes back" }]
     },
@@ -57,11 +57,12 @@
   "faq": [
     {
       "q": "Do I need to install anything?",
-      "a": "No. PlannedPlates runs in your phone’s browser. To open it like an app, add it to your home screen from the browser’s menu."
+      "a": "No. PlannedPlates runs in your phone’s browser. To open it like an app, add it to your home screen from the browser’s menu.",
+      "web": true
     },
     {
       "q": "Why confirm my email address?",
-      "a": "Meal ideas, price estimates and invitations need a confirmed address. Everything else works straight away."
+      "a": "Meal ideas, price estimates and invitations need a confirmed address."
     },
     {
       "q": "What is sent to the AI?",

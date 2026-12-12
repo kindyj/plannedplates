@@ -9,7 +9,8 @@ import { useTheme } from '@/hooks/use-theme';
 type LandingContent = {
   tagline: string;
   features: { heading: string; text: string[]; images: { src: string; alt: string }[] }[];
-  faq: { q: string; a: Rich }[];
+  // web: a question about the website, left out of the phone app.
+  faq: { q: string; a: Rich; web?: boolean }[];
 };
 const landing = content as LandingContent;
 
@@ -47,14 +48,16 @@ export function Landing() {
         </Card>
       ))}
       <Subheading>Questions</Subheading>
-      {landing.faq.map(({ q, a }) => (
-        <View key={q} style={styles.question}>
-          <Body style={styles.strong}>{q}</Body>
-          <Body muted>
-            <RichText value={a} />
-          </Body>
-        </View>
-      ))}
+      {landing.faq
+        .filter((item) => !item.web || Platform.OS === 'web')
+        .map(({ q, a }) => (
+          <View key={q} style={styles.question}>
+            <Body style={styles.strong}>{q}</Body>
+            <Body muted>
+              <RichText value={a} />
+            </Body>
+          </View>
+        ))}
       <WayIn />
       <SiteLinks />
     </Screen>

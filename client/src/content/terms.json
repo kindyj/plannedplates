@@ -29,12 +29,12 @@
       "list": [
         "Meal ideas are written by an AI and can be wrong. A recipe may not work, may not suit your diet, or may include something you asked it to avoid. Always check the ingredients yourself, especially for allergies.",
         "Price estimates are rough guesses, not prices from any store.",
-        "Both need a confirmed email address, and each household can ask for a limited number each day."
+        "Both need a confirmed email address, and there is a daily limit on requests."
       ]
     },
 
     { "h": "Grocery orders" },
-    { "p": "PlannedPlates does not buy anything or contact any store. Orders suggests how to split your list into orders that reach your store’s delivery minimum; you place them yourself, with whatever store you choose." },
+    { "p": "PlannedPlates does not buy anything or contact any store. Orders suggests how to split your list into orders, aiming for your store’s delivery minimum; you place them yourself, with whatever store you choose." },
 
     { "h": "What you put in" },
     {
