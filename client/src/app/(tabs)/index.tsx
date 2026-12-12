@@ -59,7 +59,7 @@ export default function PlanScreen() {
       </View>
 
       <View style={ui.row}>
-        <Button title="What can I make?" kind="quiet" style={ui.grow} onPress={() => router.push('/suggest')} />
+        <Button title="Meal ideas" kind="quiet" style={ui.grow} onPress={() => router.push('/suggest')} />
         <Button title="Copy last week" kind="quiet" style={ui.grow} busy={busy} onPress={copyLastWeek} />
       </View>
       <Notice text={problem ?? error} danger />

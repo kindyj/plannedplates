@@ -639,15 +639,18 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   });
 
   // Saves the suggested meals the person placed on days, all or none. Each
-  // becomes a planned meal marked as already had, because it was suggested
-  // from food on hand, and a new recipe unless it is one the household
-  // already keeps; the ingredients that were not on hand go on the week's
-  // grocery list as added items, which name the meal they are for (see
-  // SHOWN and releaseItems).
+  // becomes a planned meal, and a new recipe unless it is one the household
+  // already keeps. A meal suggested from food on hand is marked as already
+  // had, and the ingredients that were not on hand go on the week's grocery
+  // list as added items, which name the meal they are for (see SHOWN and
+  // releaseItems). A meal suggested from tastes starts from nothing on hand:
+  // it is planned like any other, and its recipe's ingredients are listed.
   api.post("/plan/accept", (req, res) => {
     const place = { date, slot: z.enum(SLOTS) };
     const Accepted = z.object({
       week: date,
+      // What the meals were suggested from.
+      from: z.enum(["on_hand", "tastes"]).default("on_hand"),
       meals: z
         .array(
           z.union([
@@ -669,36 +672,40 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
         .min(1)
         .max(LIMITS.ideasPerCall),
     });
-    const { week, meals } = parse(Accepted, req.body);
+    const { week, from, meals } = parse(Accepted, req.body);
     const days = weekDates(week);
     if (meals.some((meal) => !days.includes(meal.date))) throw new HttpError(400, "Those days are not in this week.");
+    const onHand = from === "on_hand";
 
     const entries = transaction(db, () => {
       // What a kept recipe still needs is read from the recipe as it is now.
       const placed = meals.map((meal) => {
-        if (!("recipe_id" in meal)) return { meal, toBuy: meal.ingredients.filter((row) => !row.on_hand) };
-        const kept = ownRecipe(req, meal.recipe_id);
+        const kept = "recipe_id" in meal ? ownRecipe(req, meal.recipe_id) : null;
+        if (!onHand) return { meal, kept, toBuy: [] };
+        if (!kept) return { meal, kept, toBuy: meal.ingredients.filter((row) => !row.on_hand) };
         const have = new Set(meal.have);
         return { meal, kept, toBuy: ingredientsOf(kept.id).filter((row) => !have.has(row.name)) };
       });
       const buying = placed.reduce((n, one) => n + one.toBuy.length, 0);
-      // Hidden items count too: they are kept, and show again.
-      const extras = db
-        .prepare(`SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`)
-        .get(req.household, week, week).n;
-      if (extras + buying > LIMITS.extrasPerWeek) {
-        throw new HttpError(400, `A week's list holds at most ${LIMITS.extrasPerWeek} added items.`);
+      if (buying > 0) {
+        // Hidden items count too: they are kept, and show again.
+        const extras = db
+          .prepare(`SELECT count(*) AS n FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`)
+          .get(req.household, week, week).n;
+        if (extras + buying > LIMITS.extrasPerWeek) {
+          throw new HttpError(400, `A week's list holds at most ${LIMITS.extrasPerWeek} added items.`);
+        }
       }
       const addExtra = db.prepare("INSERT INTO grocery_extras (household_id, week_start, name, entry_id) VALUES (?, ?, ?, ?)");
       return placed.map(({ meal, kept, toBuy }) => {
         let entry;
         if (kept) {
-          entry = addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: kept.id, title: kept.title, note: "", have: true });
+          entry = addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: kept.id, title: kept.title, note: "", have: onHand });
         } else {
           const recipe = { title: meal.title, servings: meal.servings, steps: meal.steps.join("\n"), notes: "", favorite: false };
           const rows = meal.ingredients.map((row) => ({ ...row, section: row.section ?? guessSection(row.name) }));
           const recipeId = writeRecipe(req.household, recipe, rows);
-          entry = addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: recipeId, title: meal.title, note: "", have: true });
+          entry = addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: recipeId, title: meal.title, note: "", have: onHand });
         }
         for (const row of toBuy) addExtra.run(req.household, week, ingredientLabel(row).slice(0, 120), entry.id);
         return entry;
@@ -1214,13 +1221,21 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     return [...own.values(), ...fresh];
   }
 
+  // Both ways of suggesting meals share one daily cap.
+  const countSuggestion = (user) =>
+    countAiCall(user, "suggest", LIMITS.aiCallsPerDay, `You have used today's ${LIMITS.aiCallsPerDay} meal suggestions. More tomorrow.`);
+
+  function requireSuggestions(req) {
+    if (!suggest) throw new HttpError(503, "Meal suggestions are not set up on this server.");
+    if (!req.user.email_verified_at) throw new HttpError(403, "Confirm your email address to use meal suggestions.");
+  }
+
   api.post("/weeks/:start/suggest", async (req, res) => {
     const start = weekStart(req);
     const body = parse(z.object({ on_hand: text(2000).min(1) }), req.body);
-    if (!suggest) throw new HttpError(503, "Meal suggestions are not set up on this server.");
-    if (!req.user.email_verified_at) throw new HttpError(403, "Confirm your email address to use meal suggestions.");
+    requireSuggestions(req);
 
-    const call = countAiCall(req.user, "suggest", LIMITS.aiCallsPerDay, `You have used today's ${LIMITS.aiCallsPerDay} meal suggestions. More tomorrow.`);
+    const call = countSuggestion(req.user);
 
     const planned = entriesBetween(req.household, start, addDays(start, 6));
     const favorites = db
@@ -1232,6 +1247,31 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       const { ideas, usage } = await suggest({ onHand: body.on_hand, planned, favorites, saved, most: LIMITS.ideasPerCall });
       recordUsage(call, usage);
       res.json({ ideas: ideasOut(ideas, saved) });
+    } catch (err) {
+      if (err instanceof AiError) throw new HttpError(502, err.message);
+      throw err;
+    }
+  });
+
+  // Dinners suggested from a line of tastes the person typed, at most one for
+  // each dinner the week has open from `today`, the device's date: a day with
+  // no main dish planned for dinner. The call is told the tastes and the
+  // week's planned dinners, so as not to repeat them, and nothing else.
+  api.post("/weeks/:start/suggest/dinners", async (req, res) => {
+    const start = weekStart(req);
+    const body = parse(z.object({ tastes: text(300).min(1), today: date }), req.body);
+    requireSuggestions(req);
+
+    const planned = entriesBetween(req.household, start, addDays(start, 6)).filter((meal) => meal.slot === "dinner" && meal.role === "main");
+    const open = weekDates(start).filter((day) => day >= body.today && !planned.some((meal) => meal.date === day));
+    if (open.length === 0) throw new HttpError(400, "Every dinner left in this week is planned.");
+    const most = Math.min(open.length, LIMITS.ideasPerCall);
+
+    const call = countSuggestion(req.user);
+    try {
+      const { ideas, usage } = await suggest({ tastes: body.tastes, planned, most });
+      recordUsage(call, usage);
+      res.json({ ideas: ideasOut(ideas, []).slice(0, most) });
     } catch (err) {
       if (err instanceof AiError) throw new HttpError(502, err.message);
       throw err;
