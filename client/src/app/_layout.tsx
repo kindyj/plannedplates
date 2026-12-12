@@ -43,7 +43,7 @@ function Screens() {
       <Stack.Protected guard={user !== null} redirectTo="sign-in">
         <Stack.Screen name="(tabs)" />
         <Stack.Screen name="meal" options={{ presentation: 'modal', headerShown: true, title: 'Add a meal' }} />
-        <Stack.Screen name="suggest" options={{ presentation: 'modal', headerShown: true, title: 'What can I make?' }} />
+        <Stack.Screen name="suggest" options={{ presentation: 'modal', headerShown: true, title: 'Meal ideas' }} />
         <Stack.Screen name="recipe/[id]" options={{ headerShown: true, title: 'Recipe' }} />
       </Stack.Protected>
       <Stack.Protected guard={user === null} redirectTo="(tabs)">

@@ -30,11 +30,36 @@ const mailer = createMailer({
   fakeDir: env.FAKE_MAIL === "1" ? join(dataDir, "fake-mail") : null,
 });
 
-// Canned ideas, so the suggestion screens can be tried with no key or spend:
-// each saved recipe that uses something typed, as if all of it were on hand,
-// then one meal for each thing typed, each needing one thing bought.
-const fakeSuggest = async ({ onHand, saved, most }) => ({
-  ideas: [
+// Canned ideas, so the suggestion screens can be tried with no key or spend.
+// From tastes: as many of these dinners as were asked for, whatever was typed.
+const CANNED_DINNERS = [
+  ["Lemon chicken with rice", "chicken thighs", "meat"],
+  ["Black bean tacos", "black beans", "pantry"],
+  ["Salmon with green beans", "salmon fillets", "meat"],
+  ["Pasta with spinach", "spaghetti", "pantry"],
+  ["Tofu stir-fry", "firm tofu", "produce"],
+  ["Turkey chili", "ground turkey", "meat"],
+  ["Lentil curry", "red lentils", "pantry"],
+];
+const fakeDinners = ({ most }) =>
+  CANNED_DINNERS.slice(0, most).map(([title, main, section]) => ({
+    saved: null,
+    missing: [],
+    title,
+    servings: 4,
+    ingredients: [
+      { quantity: 1, unit: "lb", name: main, section, on_hand: false },
+      { quantity: 1, unit: "", name: "onion", section: "produce", on_hand: false },
+      { quantity: 2, unit: "clove", name: "garlic", section: "produce", on_hand: false },
+    ],
+    steps: ["Cook the onion and garlic.", `Add the ${main} and cook through.`],
+  }));
+
+// From what is on hand: each saved recipe that uses something typed, as if
+// all of it were on hand, then one meal for each thing typed, each needing
+// one thing bought.
+const fakeFromOnHand = ({ onHand, saved, most }) =>
+  [
     ...saved.map((recipe, i) => ({
       saved: i + 1,
       missing: [],
@@ -58,7 +83,10 @@ const fakeSuggest = async ({ onHand, saved, most }) => ({
         ],
         steps: ["Cook it.", "Squeeze the lemon over it."],
       })),
-  ].slice(0, most),
+  ].slice(0, most);
+
+const fakeSuggest = async (input) => ({
+  ideas: input.tastes != null ? fakeDinners(input) : fakeFromOnHand(input),
   usage: { input_tokens: 0, output_tokens: 0 },
 });
 

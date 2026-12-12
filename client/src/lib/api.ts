@@ -62,8 +62,11 @@ export type Orders = {
   orders: { days: string[]; items: OrderItem[]; total: number; short: boolean }[];
   ordered: OrderItem[];
 };
-// A meal that can be made from what is on hand. It has no day or meal of the
-// day until the person places it.
+// What meal ideas are asked from: the food on hand, or a line of tastes for
+// the dinners not yet planned.
+export type IdeasFrom = 'on_hand' | 'tastes';
+// A suggested meal. It has no day or meal of the day until the person places
+// it. Nothing is on hand for one suggested from tastes.
 export type Idea = {
   // The saved recipe this meal is, or null for a new one.
   recipe_id: number | null;
