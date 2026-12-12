@@ -483,20 +483,20 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // Must run inside a transaction, when a meal is deleted (before it is) or
   // moved to another week. A placed suggestion lets go of the items to buy it
   // added: those not ticked off or put in an order leave the list, and the
-  // rest stay as items added by hand. An item's mark as ordered is read with
-  // its week's marks, as the orders route reads them.
+  // rest stay as items added by hand. It reads only the marks as ordered of
+  // the meal's own items, in their week as the orders route reads marks.
   function releaseItems(household, entryId) {
     const items = db.prepare("SELECT id, week_start FROM grocery_extras WHERE household_id = ? AND entry_id = ? AND checked = 0").all(household, entryId);
-    const marks = new Map();
-    const orderedIn = (week) => {
-      if (!marks.has(week)) {
-        const keys = db.prepare(`SELECT key FROM grocery_ordered WHERE household_id = ? AND ${NEAR_WEEK}`).all(household, week, week);
-        marks.set(week, new Set(keys.map((row) => row.key)));
-      }
-      return marks.get(week);
-    };
+    const ordered = new Set();
+    const marksOf = db.prepare(
+      `SELECT key FROM grocery_ordered WHERE household_id = ? AND ${NEAR_WEEK}
+       AND key IN (SELECT 'extra:' || id FROM grocery_extras WHERE household_id = ? AND entry_id = ?)`,
+    );
+    for (const week of new Set(items.map((item) => item.week_start))) {
+      for (const mark of marksOf.all(household, week, week, household, entryId)) ordered.add(mark.key);
+    }
     const remove = db.prepare("DELETE FROM grocery_extras WHERE id = ? AND household_id = ?");
-    for (const item of items) if (!orderedIn(item.week_start).has(`extra:${item.id}`)) remove.run(item.id, household);
+    for (const item of items) if (!ordered.has(`extra:${item.id}`)) remove.run(item.id, household);
     db.prepare("UPDATE grocery_extras SET entry_id = NULL WHERE household_id = ? AND entry_id = ?").run(household, entryId);
   }
 

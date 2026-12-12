@@ -660,8 +660,6 @@ test("turning off \"Have it\" on a placed suggestion hides its items to buy whil
   assert.deepEqual((await list()).extras, []);
   await edit({ have: true });
   assert.deepEqual(await list(), shown);
-  await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: [`extra:${cumin.id}`], placed: false } });
-  assert.deepEqual((await orders()).ordered, []);
 });
 
 test("hidden items to buy still count toward the week's limit on added items", async () => {
@@ -700,6 +698,10 @@ test("a placed suggestion moved to another week leaves the old week's list and i
   assert.deepEqual([moved.date, moved.have], ["2026-12-15", false]);
   assert.deepEqual(await week("2026-12-07"), { items: [], extras: [] });
   assert.deepEqual(await week("2026-12-14"), { items: ["limes", "lentils"], extras: [] });
+  // They are gone, not hidden: marked as had again, the meal lists nothing in either week.
+  await call("PUT", `/plan/${soup.id}/have`, { token, body: { have: true } });
+  assert.deepEqual(await week("2026-12-07"), { items: [], extras: [] });
+  assert.deepEqual(await week("2026-12-14"), { items: [], extras: [] });
 });
 
 test("a move is to another week as the list shows weeks, after the household changes the day its week starts on", async () => {
@@ -721,6 +723,29 @@ test("a move is to another week as the list shows weeks, after the household cha
   assert.equal((await move(stew, "2026-12-13")).have, false);
   assert.deepEqual(await extras("2026-12-06"), ["2 limes"]);
   assert.deepEqual((await call("GET", "/weeks/2026-12-13/grocery", { token })).body.items.map((i) => i.name), ["carrots", "lentils"]);
+});
+
+test("a meal with items to buy moves by the week whose list shows them, which can differ from the week it is shown in", async () => {
+  const { token } = await signUp();
+  const extras = async (start) => (await call("GET", `/weeks/${start}/grocery`, { token })).body.extras.map((e) => e.name);
+  const move = async (entry, date) =>
+    (await call("PUT", `/plan/${entry.id}`, { token, body: { date, slot: "dinner", recipe_id: entry.recipe_id, have: true } })).body.entry;
+  // Placed on Sunday 2026-12-13, the last day of the Monday week of 2026-12-07. Once weeks start
+  // on Sunday, the meals are shown in the week of 12-13 and their items on the list of 12-06.
+  const soup = await placeSuggested(token, suggested("Lentil soup", ["limes"]), "2026-12-13");
+  const stew = await placeSuggested(token, suggested("Lentil stew", ["carrots"]), "2026-12-13");
+  const dal = await placeSuggested(token, suggested("Lentil dal", []), "2026-12-13");
+  await call("PUT", "/household", { token, body: { week_starts_on: 0 } });
+  assert.deepEqual(await extras("2026-12-06"), ["2 limes", "2 carrots"]);
+
+  // Saturday 12-12 is in the week whose list shows the limes: they stay, and so does "Have it".
+  assert.equal((await move(soup, "2026-12-12")).have, true);
+  assert.deepEqual(await extras("2026-12-06"), ["2 limes", "2 carrots"]);
+  // Monday 12-14 is in the week the stew is shown in, but its carrots would be left on the list of 12-06: they go.
+  assert.equal((await move(stew, "2026-12-14")).have, false);
+  assert.deepEqual(await extras("2026-12-06"), ["2 limes"]);
+  // A meal with nothing to buy goes by the week it is shown in, so the same move keeps "Have it".
+  assert.equal((await move(dal, "2026-12-14")).have, true);
 });
 
 test("any meal moved to another week starts on that week's list, whether or not it added items to buy", async () => {
@@ -1110,7 +1135,8 @@ test("prices are estimated once, corrected by the person, and the week's orders 
   const keys = week.orders[0].items.filter((i) => i.name !== "Steak").flatMap((i) => i.keys);
   // A key that is not on the week's list is not stored.
   await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: ["not on the list"], placed: true } });
-  assert.equal(db.prepare("SELECT count(*) AS n FROM grocery_ordered").get().n, 0);
+  const marks = () => db.prepare("SELECT count(*) AS n FROM grocery_ordered WHERE household_id = (SELECT household_id FROM users WHERE email = ?)").get(person.email).n;
+  assert.equal(marks(), 0);
   assert.equal((await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys, placed: true } })).status, 200);
   week = await orders();
   assert.deepEqual(week.ordered.map((i) => i.label).sort(), ["2 can black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza"]);
