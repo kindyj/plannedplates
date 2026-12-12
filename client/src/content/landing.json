@@ -1,0 +1,87 @@
+{
+  "title": "PlannedPlates: plan the week’s meals and shop from one list",
+  "description": "A weekly meal planner for your phone. Plan the week, keep your recipes, shop from one grocery list split into orders, and get meal ideas from what you already have.",
+  "tagline": "Plan the week’s meals, keep your recipes, and shop from one list.",
+  "features": [
+    {
+      "heading": "A week of meals",
+      "text": [
+        "Plan breakfasts, lunches, dinners and snacks, and a side with any dinner, on a week that starts on the day you choose. Copy last week in one tap.",
+        "Meals you typed before are offered again, and any of them can become a recipe. Mark a meal “Have it” when you already have what it needs: it stays on the plan and off the grocery list."
+      ],
+      "images": [{ "src": "/screenshots/plan.png", "alt": "A week’s plan, with a card for each day and its meals" }]
+    },
+    {
+      "heading": "Your recipes",
+      "text": [
+        "Type the ingredients one per line, such as “1 1/2 cups flour”, and they are read into amounts. Star your favorites, and search once the list grows.",
+        "Plan a recipe and its ingredients go on that week’s grocery list."
+      ],
+      "images": [{ "src": "/screenshots/recipe.png", "alt": "A saved recipe with its ingredients and steps" }]
+    },
+    {
+      "heading": "One grocery list, split into orders",
+      "text": [
+        "The week’s recipes are added up into one list, grouped by store section, to tick off as you shop. Add anything else by hand.",
+        "Orders splits the list into orders that each reach your store’s free-delivery minimum, with fresh food bought for the days it is needed. Prices start as estimates and you can put in what you actually pay. Mark an order as ordered and it moves out of the way."
+      ],
+      "images": [
+        { "src": "/screenshots/groceries.png", "alt": "The week’s grocery list, grouped by store section" },
+        { "src": "/screenshots/orders.png", "alt": "The list split into orders, each with its total" }
+      ]
+    },
+    {
+      "heading": "What can I make?",
+      "text": [
+        "List the food you already have and get back only the meals it can make, your own recipes first where they fit, with what each still needs. Pick a day for one and only what is missing goes on the list.",
+        "Or fill the dinners not yet planned this week from one line about what you like and what you avoid, such as “quick, vegetarian, no mushrooms”. Nothing is planned until you pick a day for an idea.",
+        "Ideas come from Claude, Anthropic’s AI, once your email address is confirmed."
+      ],
+      "images": [{ "src": "/screenshots/ideas.png", "alt": "Dinner ideas for the nights not yet planned, each with what it needs and a day to pick" }]
+    },
+    {
+      "heading": "Staples that come back",
+      "text": [
+        "Make anything on the list come back every week, every 2 weeks or every 4 weeks: milk, coffee, paper towels. Tick it off like any item, or skip it for a week."
+      ],
+      "images": [{ "src": "/screenshots/staples.png", "alt": "A staple on the grocery list with how often it comes back" }]
+    },
+    {
+      "heading": "Share a household",
+      "text": [
+        "Invite someone by email to plan and shop from the same week. You both see and change the same plan, recipes and list, and while the list is open, what one of you ticks off shows on the other’s phone within a few seconds."
+      ],
+      "images": [{ "src": "/screenshots/household.png", "alt": "The Account tab, showing who the household is shared with" }]
+    }
+  ],
+  "faq": [
+    {
+      "q": "Do I need to install anything?",
+      "a": "No. PlannedPlates runs in your phone’s browser. To open it like an app, add it to your home screen from the browser’s menu."
+    },
+    {
+      "q": "Why confirm my email address?",
+      "a": "Meal ideas, price estimates and invitations need a confirmed address. Everything else works straight away."
+    },
+    {
+      "q": "What is sent to the AI?",
+      "a": ["Only what each request needs, and only when you ask: what you typed and the meals already planned that week, with some of your saved recipes for “What can I make?”, or the items on your list for price estimates. Your email address is never sent. The ", { "text": "Privacy policy", "href": "/privacy" }, " lists exactly what each request sends."]
+    },
+    {
+      "q": "Does PlannedPlates order my groceries?",
+      "a": "No. It splits your list into orders and remembers what you marked as ordered. You place the orders with your store."
+    },
+    {
+      "q": "What happens to my recipes if I join someone’s household?",
+      "a": "You get theirs, and what you had is left behind: if nobody else shared it, it is deleted. The invitation tells you what would be left before you join."
+    },
+    {
+      "q": "How do I delete my account?",
+      "a": "On the Account tab, with your password. If you share a household, its recipes, plans and lists stay with the others; otherwise they are deleted with your account."
+    },
+    {
+      "q": "Is it open source?",
+      "a": ["Yes, under the GNU Affero General Public License. The code is at ", { "text": "{repository}", "href": "{repository}" }, "."]
+    }
+  ]
+}

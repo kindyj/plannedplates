@@ -1,0 +1,68 @@
+{
+  "title": "Terms of use",
+  "description": "The agreement between you and PlannedPlates for using the meal planner.",
+  "updated": "[EFFECTIVE DATE]",
+  "blocks": [
+    { "p": ["These terms are the agreement between you and {operator} (“we”) for using PlannedPlates. By creating an account or using PlannedPlates, you accept them, along with the ", { "text": "Privacy policy", "href": "/privacy" }, ". If you do not accept them, do not use PlannedPlates."] },
+
+    { "h": "Your account" },
+    {
+      "list": [
+        "You must be at least [MINIMUM AGE] to create an account.",
+        "Use an email address that is yours. The links to confirm it, reset your password and join a household are sent there.",
+        "Keep your password to yourself. You are responsible for what is done with your account.",
+        "You can delete your account at any time, on the Account tab."
+      ]
+    },
+
+    { "h": "Sharing a household" },
+    {
+      "list": [
+        "Everyone in a household can see and change its plan, recipes, lists, prices and settings, and sees the other members’ email addresses. Invite only people you want to share them with.",
+        "Invite only people who would want the invitation. It is sent by email, with your email address in it.",
+        "The member who has been in a household longest can remove others. Anyone can leave."
+      ]
+    },
+
+    { "h": "Meal ideas and price estimates" },
+    {
+      "list": [
+        "Meal ideas are written by an AI and can be wrong. A recipe may not work, may not suit your diet, or may include something you asked it to avoid. Always check the ingredients yourself, especially for allergies.",
+        "Price estimates are rough guesses, not prices from any store.",
+        "Both need a confirmed email address, and each household can ask for a limited number each day."
+      ]
+    },
+
+    { "h": "Grocery orders" },
+    { "p": "PlannedPlates does not buy anything or contact any store. Orders suggests how to split your list into orders that reach your store’s delivery minimum; you place them yourself, with whatever store you choose." },
+
+    { "h": "What you put in" },
+    {
+      "list": [
+        "Your recipes, plans and lists remain yours. You let us store them, and use them as needed to run PlannedPlates for you and your household, including sending parts of them to Anthropic when you ask for meal ideas or price estimates, as the Privacy policy describes.",
+        "Do not put in anything you have no right to share."
+      ]
+    },
+
+    { "h": "Fair use" },
+    { "p": "Do not use PlannedPlates to break the law, to send invitations to people who have not asked for them, to get into other people’s accounts or data, or to disrupt or overload the service. Do not create accounts or make requests by automated means, and do not try to get round its limits. We may suspend or delete an account that breaks these terms." },
+
+    { "h": "Open source" },
+    { "p": ["PlannedPlates’ source code is published under the GNU Affero General Public License, version 3, at ", { "text": "{repository}", "href": "{repository}" }, ". That license covers the code. These terms cover your use of PlannedPlates as we run it at plannedplates.com."] },
+
+    { "h": "The service" },
+    { "p": "PlannedPlates is provided as it is. We do not promise that it will always be available, that it is free of errors, or that what you save can never be lost: keep your own copy of anything you cannot do without. We may change or stop any part of it." },
+
+    { "h": "Responsibility" },
+    { "p": "As far as the law allows, we are not responsible for any loss that comes from using PlannedPlates, including from following a meal idea or relying on a price estimate." },
+
+    { "h": "Law" },
+    { "p": "These terms are governed by the laws of [GOVERNING LAW]." },
+
+    { "h": "Changes to these terms" },
+    { "p": "We may change these terms. The date at the top shows when they last changed. If you keep using PlannedPlates after a change, the new terms apply." },
+
+    { "h": "Contact" },
+    { "p": ["Write to ", { "text": "{contact}", "href": "mailto:{contact}" }, "."] }
+  ]
+}

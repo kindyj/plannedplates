@@ -19,6 +19,7 @@ fi
 
 npm test
 (cd client && npm ci && npx expo export --platform web)
+node scripts/prerender.js   # the landing page, privacy policy and terms as HTML
 
 # The zip is HEAD plus client/dist, which git ignores. Azure runs npm install
 # for the root package.json itself.

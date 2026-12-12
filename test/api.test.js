@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { prerender, renderPages } from "../scripts/pages.js";
 import { createApp, LIMITS, TITLES_SQL } from "../server/app.js";
 import { buildOrders } from "../server/batches.js";
 import { recipesThatFit, recipesUsing, savedRecipeText } from "../server/ingredients.js";
@@ -1082,6 +1084,66 @@ test("the website serves its files, the app's page for a screen, and 404 for a f
     await new Promise((resolve) => site.close(resolve));
     rmSync(webDir, { recursive: true, force: true });
   }
+});
+
+test("the landing page, privacy policy and terms are served as HTML with their text, and other screens get the app's page", async () => {
+  const contentDir = join(dirname(fileURLToPath(import.meta.url)), "..", "client", "src", "content");
+  const read = (name) => JSON.parse(readFileSync(join(contentDir, `${name}.json`), "utf8"));
+  const [site, landing, privacy, terms] = ["site", "landing", "privacy", "terms"].map(read);
+  const webDir = mkdtempSync(join(tmpdir(), "plates-web-"));
+  const shell = '<!doctype html><html><head><title>PlannedPlates</title></head><body><div id="root"></div><script src="/_expo/static/js/web/entry-1.js" defer></script></body></html>';
+  writeFileSync(join(webDir, "index.html"), shell);
+  prerender({ contentDir, distDir: webDir });
+
+  const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", webDir });
+  const web = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  // Fetched as a search engine would, without running the app.
+  const page = async (path) => {
+    const response = await fetch(`http://127.0.0.1:${web.address().port}${path}`);
+    assert.equal(response.status, 200, path);
+    assert.equal(response.headers.get("cache-control"), "no-cache", path);
+    return response.text();
+  };
+  try {
+    const home = await page("/");
+    assert.ok(home.includes(`<title>${landing.title}</title>`));
+    assert.ok(home.includes(landing.tagline));
+    for (const feature of landing.features) assert.ok(home.includes(`<h2>${feature.heading}</h2>`), feature.heading);
+    for (const { q } of landing.faq) assert.ok(home.includes(`<h3>${q}</h3>`), q);
+    assert.ok(home.includes('href="/sign-in?create=1"') && home.includes('href="/sign-in"'), "sign up and sign in");
+    assert.ok(home.includes('<script src="/signed-in.js"></script>'), "someone signed in is not shown the landing page");
+    assert.equal((await fetch(`http://127.0.0.1:${web.address().port}/signed-in.js`)).status, 200);
+
+    for (const [path, doc] of [["/privacy", privacy], ["/terms", terms]]) {
+      const html = await page(path);
+      assert.ok(html.includes(`<title>${doc.title} · PlannedPlates</title>`), path);
+      assert.ok(html.includes(`<h1>${doc.title}</h1>`), path);
+      for (const block of doc.blocks.filter((b) => "h" in b)) assert.ok(html.includes(`<h2>${block.h}</h2>`), `${path} ${block.h}`);
+      assert.ok(html.includes(`<a href="mailto:${site.contact}">${site.contact}</a>`), `${path} names the contact address`);
+      assert.ok(!JSON.stringify(doc).includes(site.contact), `${path} takes the contact address from site.json`);
+      assert.ok(html.includes(`<a href="${site.repository}">`), `${path} links the source code`);
+    }
+
+    for (const html of [home, await page("/privacy"), await page("/terms")]) {
+      assert.ok(html.includes('<script src="/_expo/static/js/web/entry-1.js" defer></script>'), "the app starts over the page");
+      assert.ok(html.includes('<a href="/privacy">Privacy policy</a>') && html.includes('<a href="/terms">Terms of use</a>'));
+    }
+    assert.equal(await page("/recipes"), shell, "any other screen is the app's own page");
+  } finally {
+    await new Promise((resolve) => web.close(resolve));
+    rmSync(webDir, { recursive: true, force: true });
+  }
+});
+
+test("the pages escape their text as HTML", () => {
+  const doc = { title: "A <b>", description: "x", updated: "today", blocks: [{ p: ["Costs $& & more ", { text: "<i>", href: '/a"b' }] }] };
+  const landing = { title: "t", description: "d", tagline: "t", features: [], faq: [] };
+  const pages = renderPages({ shell: "<title>x</title></head><div id=\"root\"></div>", site: { url: "https://x.test", repository: "https://x.test/code" }, landing, privacy: doc, terms: doc });
+  const html = pages["pages/privacy.html"];
+  assert.ok(html.includes("<h1>A &lt;b&gt;</h1>"));
+  assert.ok(html.includes('Costs $&amp; &amp; more <a href="/a&quot;b">&lt;i&gt;</a>'));
 });
 
 test("a household chooses the day its week starts on, and each week keeps its ticks and added items", async () => {
