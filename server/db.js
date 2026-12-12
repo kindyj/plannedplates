@@ -124,6 +124,31 @@ CREATE TABLE IF NOT EXISTS grocery_ordered (
   key TEXT NOT NULL,
   PRIMARY KEY (household_id, week_start, key)
 );
+
+-- What a household buys again and again: on the list every 1, 2 or 4 weeks,
+-- counted from the week that holds the date in since.
+CREATE TABLE IF NOT EXISTS staples (
+  id INTEGER PRIMARY KEY,
+  household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  quantity REAL,
+  unit TEXT NOT NULL DEFAULT '',
+  section TEXT NOT NULL,
+  every INTEGER NOT NULL CHECK (every IN (1, 2, 4)),
+  since TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS staples_household ON staples(household_id);
+
+-- What was done with a staple in one week, stored against the first date of
+-- that week as a week's ticks are. It goes with the staple.
+CREATE TABLE IF NOT EXISTS staple_weeks (
+  staple_id INTEGER NOT NULL REFERENCES staples(id) ON DELETE CASCADE,
+  week_start TEXT NOT NULL,
+  checked INTEGER NOT NULL DEFAULT 0,
+  skipped INTEGER NOT NULL DEFAULT 0,
+  ordered INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (staple_id, week_start)
+);
 `;
 
 // WAL needs shared memory, which a network disk cannot give (Azure App

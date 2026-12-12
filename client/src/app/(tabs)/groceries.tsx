@@ -3,14 +3,15 @@ import { useCallback, useRef, useState } from 'react';
 import { AppState, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { OrdersView } from '@/components/orders';
-import { Body, Button, Card, Check, Chip, Heading, Label, Loading, Notice, Screen, styles as ui } from '@/components/ui';
+import { MoreButton, RepeatChoices, StapleRow, type StapleChange } from '@/components/staples';
+import { Body, Button, Card, Check, Chip, confirm, Heading, Label, Loading, Notice, Screen, styles as ui } from '@/components/ui';
 import { useLoad } from '@/hooks/use-load';
 import { useTheme } from '@/hooks/use-theme';
-import { api, formatIngredient, SECTIONS, type GroceryExtra, type GroceryItem } from '@/lib/api';
+import { api, formatIngredient, SECTIONS, type Every, type GroceryExtra, type GroceryItem, type Staple } from '@/lib/api';
 import { weekLabel } from '@/lib/dates';
 import { useSession } from '@/lib/session';
 
-type List = { items: GroceryItem[]; extras: GroceryExtra[] };
+type List = { items: GroceryItem[]; extras: GroceryExtra[]; staples: Staple[] };
 
 export default function GroceriesScreen() {
   const theme = useTheme();
@@ -18,6 +19,9 @@ export default function GroceriesScreen() {
   const [name, setName] = useState('');
   const [problem, setProblem] = useState<string | null>(null);
   const [view, setView] = useState<'list' | 'orders'>('list');
+  // The row whose choices are showing: `extra:` or `staple:` and its id.
+  const [open, setOpen] = useState<string | null>(null);
+  const toggleOpen = (row: string) => setOpen((current) => (current === row ? null : row));
   const { data, setData, error, reload, discard } = useLoad(useCallback(() => api<List>('GET', `/weeks/${week}/grocery`), [week]));
   // Changes of this device that the server has not answered yet.
   const saving = useRef(0);
@@ -97,7 +101,53 @@ export default function GroceriesScreen() {
     saving.current -= 1;
   }
 
-  const left = data ? [...data.items, ...data.extras].filter((i) => !i.checked).length : 0;
+  // The item becomes the staple's line this week, with its tick.
+  async function makeStaple(extra: GroceryExtra, every: Every) {
+    setOpen(null);
+    saving.current += 1;
+    try {
+      const { staple } = await api<{ staple: Staple }>('POST', `/weeks/${week}/staples`, { extra_id: extra.id, every });
+      // A read from before the change would show the item and not the staple.
+      discard();
+      setData(
+        (list) =>
+          list && {
+            ...list,
+            extras: list.extras.filter((e) => e.id !== extra.id),
+            staples: [...list.staples.filter((s) => s.id !== staple.id), staple],
+          },
+      );
+    } catch (err) {
+      setProblem((err as Error).message);
+    }
+    saving.current -= 1;
+  }
+
+  function changeStaple(staple: Staple, change: StapleChange) {
+    if (!data) return;
+    const staples = data.staples.map((s) => (s.id === staple.id ? { ...s, ...change } : s));
+    save({ ...data, staples }, api('PUT', `/weeks/${week}/staples/${staple.id}`, change));
+  }
+
+  async function removeStaple(staple: Staple) {
+    const label = formatIngredient(staple);
+    const sure = await confirm(`Stop buying ${label}?`, 'It no longer comes back on the list. A week where it was ticked off or ordered keeps it.', 'Remove');
+    if (!sure) return;
+    setOpen(null);
+    discard();
+    setData((list) => list && { ...list, staples: list.staples.filter((s) => s.id !== staple.id) });
+    saving.current += 1;
+    try {
+      await api('DELETE', `/staples/${staple.id}`);
+    } catch (err) {
+      setProblem((err as Error).message);
+    }
+    saving.current -= 1;
+    // Ticked off or ordered this week, it is back as an item added to the list.
+    reload();
+  }
+
+  const left = data ? [...data.items, ...data.extras, ...data.staples.filter((s) => !s.skipped)].filter((i) => !i.checked).length : 0;
 
   return (
     <Screen>
@@ -127,7 +177,8 @@ export default function GroceriesScreen() {
         data &&
         SECTIONS.map((section) => {
           const items = data.items.filter((i) => i.section === section);
-          if (items.length === 0) return null;
+          const staples = data.staples.filter((s) => s.section === section);
+          if (items.length === 0 && staples.length === 0) return null;
           return (
             <Card key={section}>
               <Label>{section}</Label>
@@ -141,6 +192,16 @@ export default function GroceriesScreen() {
                   onPress={() => toggleItem(item)}
                 />
               ))}
+              {staples.map((staple) => (
+                <StapleRow
+                  key={staple.id}
+                  staple={staple}
+                  open={open === `staple:${staple.id}`}
+                  onOpen={() => toggleOpen(`staple:${staple.id}`)}
+                  onChange={(change) => changeStaple(staple, change)}
+                  onRemove={() => removeStaple(staple)}
+                />
+              ))}
             </Card>
           );
         })}
@@ -149,13 +210,17 @@ export default function GroceriesScreen() {
         <Card>
           <Label>Also on the list</Label>
           {data.extras.map((extra) => (
-            <View key={extra.id} style={ui.row}>
-              <View style={ui.grow}>
-                <Check label={extra.name} checked={extra.checked} strike onPress={() => toggleExtra(extra)} />
+            <View key={extra.id}>
+              <View style={ui.row}>
+                <View style={ui.grow}>
+                  <Check label={extra.name} checked={extra.checked} strike onPress={() => toggleExtra(extra)} />
+                </View>
+                <MoreButton label={`Buy ${extra.name} again`} open={open === `extra:${extra.id}`} onPress={() => toggleOpen(`extra:${extra.id}`)} />
+                <Pressable accessibilityRole="button" accessibilityLabel={`Remove ${extra.name}`} hitSlop={12} onPress={() => removeExtra(extra)}>
+                  <Text style={[styles.remove, { color: theme.muted }]}>×</Text>
+                </Pressable>
               </View>
-              <Pressable accessibilityRole="button" accessibilityLabel={`Remove ${extra.name}`} hitSlop={12} onPress={() => removeExtra(extra)}>
-                <Text style={[styles.remove, { color: theme.muted }]}>×</Text>
-              </Pressable>
+              {open === `extra:${extra.id}` && <RepeatChoices onPick={(every) => makeStaple(extra, every)} />}
             </View>
           ))}
           <View style={ui.row}>
