@@ -745,6 +745,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
         name: meal.title,
         section: guessSection(meal.title),
         recipe_title: `${weekdayName(meal.date)} ${meal.slot}`,
+        typed: true,
       }));
     return [...rows, ...typed].sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0));
   }
@@ -1283,19 +1284,20 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // The week's list as lines to order: what is not ticked off as got, each
   // with the price and kind the household has for it.
   //
-  // Food that does not keep (FRESH) is a line for each day it is needed, so it
-  // can be ordered close to that day; everything else is bought once for the
-  // week, on the first day it is needed. `placed` holds the keys already put
+  // Food that does not keep (FRESH), and a meal typed without a recipe, is a
+  // line for each day it is needed, so it can be ordered close to that day;
+  // everything else is bought once for the week, on the first day it is needed. `placed` holds the keys already put
   // in an order.
   function orderLines(household, start, placed = new Set()) {
     const rows = weekRows(household, start);
     const list = weekList(household, start, rows);
     const checked = new Set(list.items.filter((item) => item.checked).map((item) => item.key));
-    const fresh = rows.filter((row) => FRESH.includes(row.section));
+    const daily = (row) => row.typed || FRESH.includes(row.section);
+    const fresh = rows.filter(daily);
     const perDay = weekDates(start).flatMap((day) =>
       buildGroceryList(fresh.filter((row) => row.date === day)).map((item) => ({ ...item, checked: checked.has(item.key) })),
     );
-    const perWeek = buildGroceryList(rows.filter((row) => !FRESH.includes(row.section))).map((item) => ({ ...item, checked: checked.has(item.key) }));
+    const perWeek = buildGroceryList(rows.filter((row) => !daily(row))).map((item) => ({ ...item, checked: checked.has(item.key) }));
     const facts = new Map(
       db.prepare("SELECT name, price, price_by, kind, kind_by FROM item_facts WHERE household_id = ?").all(household).map((f) => [f.name, f]),
     );

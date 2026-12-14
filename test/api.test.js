@@ -1791,6 +1791,39 @@ test("fresh food for a later day is bought again in that day's order", async () 
   assert.deepEqual(await orders("2026-12-14"), [[["2026-12-18"], 40, false]]);
 });
 
+test("a typed meal planned again after the same meal was ordered is listed in an order of its own", async () => {
+  const { token } = await signUp();
+  const week = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const orders = async () => (await week()).orders.map((o) => [o.days, o.items.map((i) => i.label), o.total, o.short]);
+  await call("PUT", "/items/fact", { token, body: { name: "frozen pizza", price: 40, kind: "food" } });
+  const plan = (date, body) => call("POST", "/plan", { token, body: { date, slot: "dinner", ...body } });
+
+  // A typed meal is bought as it is named for its own day, even when it keeps.
+  await plan("2026-12-07", { title: "Frozen pizza" });
+  await plan("2026-12-11", { title: "Frozen pizza" });
+  assert.deepEqual(await orders(), [
+    [["2026-12-07"], ["Frozen pizza"], 40, false],
+    [["2026-12-11"], ["Frozen pizza"], 40, false],
+  ]);
+
+  // Placing the first leaves the second to order, counted in full.
+  const first = (await week()).orders[0];
+  await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: first.items.flatMap((i) => i.keys), placed: true } });
+  assert.deepEqual(await orders(), [[["2026-12-11"], ["Frozen pizza"], 40, false]]);
+
+  // The same for a recipe's fresh ingredient of the same name and unit planned again on a later day.
+  await call("PUT", "/items/fact", { token, body: { name: "salmon", price: 40, kind: "food" } });
+  const recipe = (await call("POST", "/recipes", { token, body: { title: "Salmon", ingredients_text: "1 lb salmon" } })).body.recipe;
+  for (const date of ["2026-12-08", "2026-12-09"]) await plan(date, { recipe_id: recipe.id, title: "Salmon" });
+  assert.deepEqual((await orders()).map((o) => o[0]), [["2026-12-08"], ["2026-12-09"], ["2026-12-11"]]);
+  const salmon = (await week()).orders[0];
+  await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: salmon.items.flatMap((i) => i.keys), placed: true } });
+  assert.deepEqual(await orders(), [
+    [["2026-12-09"], ["1 lb salmon"], 40, false],
+    [["2026-12-11"], ["Frozen pizza"], 40, false],
+  ]);
+});
+
 test("staples are priced like any item and bought in the week's first order, each week", async () => {
   clock += 16 * 60_000;
   const person = await signUp();
