@@ -1173,6 +1173,20 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     );
   }
 
+  // What a call that was made but gave no answer is answered with. The tokens it
+  // used are recorded first; a failure to record them goes to the log and does
+  // not replace the answer the person is owed.
+  function unansweredCall(call, err) {
+    if (err.usage) {
+      try {
+        recordUsage(call, err.usage);
+      } catch (writeErr) {
+        console.error("usage not recorded:", writeErr);
+      }
+    }
+    return new HttpError(502, err.message);
+  }
+
   // The household's saved recipes that use something on hand, the best
   // matches first, as many as one call is told about. The search reads the
   // names of a fixed number of ingredient rows, newest recipes first, so its
@@ -1248,7 +1262,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       recordUsage(call, usage);
       res.json({ ideas: ideasOut(ideas, saved) });
     } catch (err) {
-      if (err instanceof AiError) throw new HttpError(502, err.message);
+      if (err instanceof AiError) throw unansweredCall(call, err);
       throw err;
     }
   });
@@ -1273,7 +1287,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       recordUsage(call, usage);
       res.json({ ideas: ideasOut(ideas, []).slice(0, most) });
     } catch (err) {
-      if (err instanceof AiError) throw new HttpError(502, err.message);
+      if (err instanceof AiError) throw unansweredCall(call, err);
       throw err;
     }
   });
@@ -1528,7 +1542,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       });
       res.json({ estimated: saved.length });
     } catch (err) {
-      if (err instanceof AiError) throw new HttpError(502, err.message);
+      if (err instanceof AiError) throw unansweredCall(call, err);
       throw err;
     }
   });
