@@ -21,5 +21,14 @@ export function createThrottle({ limit, windowMs, now = Date.now }) {
     clear(key) {
       windows.delete(key);
     },
+    // Forgets the keys whose window is over, so that a key not seen again is not kept.
+    prune() {
+      const time = now();
+      for (const [k, w] of windows) if (time >= w.resetAt) windows.delete(k);
+    },
+    // How many keys are held.
+    size() {
+      return windows.size;
+    },
   };
 }

@@ -364,7 +364,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       const gone = db
         .prepare("DELETE FROM users WHERE id = ? AND EXISTS (SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = users.id) RETURNING household_id")
         .get(req.user.id, req.sessionHash);
-      if (!gone) return;
+      if (!gone) throw new HttpError(401, "Sign in again to delete your account.");
       // Invitations sent to this address are over, and no longer hold it. The rows stay for their senders' count of the day.
       db.prepare("UPDATE invitations SET email = '', closed = 1 WHERE email = ?").run(req.user.email);
       // Calls stay counted for the household, and belong to nobody: a later account may be given this id.
@@ -983,6 +983,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
 
   const INVITE_DAYS = 7;
   const DAY_MS = 86_400_000;
+  const HOUR_MS = 3_600_000;
   const utcDayNow = () => new Date(now()).toISOString().slice(0, 10);
 
   // The first is the one who has been in the household longest.
@@ -998,6 +999,21 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     db.prepare("DELETE FROM invitations WHERE created_at <= ? AND (closed = 1 OR expires_at <= ?)").run(now() - DAY_MS, now());
   }
   forgetOldInvitations();
+
+  // What is kept only for a while is forgotten on a timer too, so that nothing
+  // depends on someone using the site: old invitations, and the throttles' keys
+  // (which include invited addresses). Returns a function that stops it.
+  // The timer does not keep the process alive.
+  function tidy() {
+    forgetOldInvitations();
+    for (const throttle of [signInByEmail, authByAddress, mailByAddress]) throttle.prune();
+  }
+  app.tidy = tidy;
+  app.startTidying = (every = HOUR_MS, repeat = setInterval) => {
+    const timer = repeat(tidy, every);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  };
 
   function invitationFor(token) {
     const row = db

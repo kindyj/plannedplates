@@ -118,4 +118,6 @@ const app = createApp({
 });
 
 const host = env.HOST ?? (live ? "0.0.0.0" : "127.0.0.1");
-app.listen(port, host, () => console.log(`PlannedPlates is listening on http://${host}:${port}`));
+const server = app.listen(port, host, () => console.log(`PlannedPlates is listening on http://${host}:${port}`));
+const stopTidying = app.startTidying();
+server.on("close", stopTidying);
