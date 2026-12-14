@@ -1731,11 +1731,11 @@ test("what an order already placed holds counts as nothing in the orders left, u
 
   // Fresh food the order holds for the same day, in another unit, counts as nothing too.
   await plan("2026-12-07", "lunch", "Steak salad", "8 oz steak");
-  assert.deepEqual(await left(), [[["2026-12-07", "2026-12-11"], ["0.25 cup olive oil", "1 lb salmon", "8 oz steak"], 30, true]]);
+  assert.deepEqual(await left(), [[["2026-12-11"], ["0.25 cup olive oil", "1 lb salmon", "8 oz steak"], 30, true]]);
 
   // An item added by hand after the order was placed is a second purchase.
   await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "Olive oil" } });
-  assert.deepEqual(await left(), [[["2026-12-07", "2026-12-11"], ["0.25 cup olive oil", "1 lb salmon", "8 oz steak", "Olive oil"], 39, false]]);
+  assert.deepEqual(await left(), [[["2026-12-11"], ["0.25 cup olive oil", "1 lb salmon", "8 oz steak", "Olive oil"], 39, false]]);
 
   // Once ordered, an item added by hand holds its name as a recipe's line does, ticked off or not.
   await call("PUT", "/items/fact", { token, body: { name: "rice", price: 5, kind: "food" } });
@@ -1747,6 +1747,41 @@ test("what an order already placed holds counts as nothing in the orders left, u
   assert.deepEqual(await left(), saturday);
   await call("PUT", `/grocery/extras/${rice.id}`, { token, body: { checked: true } });
   assert.deepEqual(await left(), saturday);
+});
+
+test("the orders response marks the lines an order already placed holds, and their days stay out of the label", async () => {
+  const { token } = await signUp();
+  const orders = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const covered = (week) => week.orders.map((o) => [o.days, o.items.map((i) => [i.label, i.covered]).sort()]);
+  const plan = async (date, slot, title, ingredients_text) => {
+    const recipe = (await call("POST", "/recipes", { token, body: { title, ingredients_text } })).body.recipe;
+    await call("POST", "/plan", { token, body: { date, slot, recipe_id: recipe.id, title } });
+  };
+  for (const [name, price] of [["steak", 40], ["olive oil", 9], ["salmon", 30]]) {
+    await call("PUT", "/items/fact", { token, body: { name, price, kind: "food" } });
+  }
+  await plan("2026-12-07", "dinner", "Steak", "1 lb steak\n1 tbsp olive oil");
+  const monday = (await orders()).orders;
+  assert.deepEqual(covered({ orders: monday }), [[["2026-12-07"], [["1 lb steak", false], ["1 tbsp olive oil", false]].sort()]]);
+  await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: monday[0].items.flatMap((i) => i.keys), placed: true } });
+
+  // Friday needs only a quarter cup of the oil Monday's order holds: the line is listed, marked, and the order has no day to label.
+  await plan("2026-12-11", "dinner", "Oil", "1/4 cup olive oil");
+  const only = await orders();
+  assert.deepEqual(covered(only), [[[], [["0.25 cup olive oil", true]]]]);
+  assert.deepEqual(only.ordered.map((i) => i.covered), [false, false]);
+
+  // With salmon too, the oil is marked and Friday is the order's one day. Fresh steak for Monday
+  // in another unit is held for Monday, so it is marked and does not bring Monday into the label.
+  await plan("2026-12-11", "lunch", "Salmon", "1 lb salmon");
+  await plan("2026-12-07", "lunch", "Steak salad", "8 oz steak");
+  assert.deepEqual(covered(await orders()), [[["2026-12-11"], [["0.25 cup olive oil", true], ["1 lb salmon", false], ["8 oz steak", true]]]]);
+
+  // An item added by hand is a second purchase, so it is not marked.
+  await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "Olive oil" } });
+  assert.deepEqual(covered(await orders()), [
+    [["2026-12-11"], [["0.25 cup olive oil", true], ["1 lb salmon", false], ["8 oz steak", true], ["Olive oil", false]]],
+  ]);
 });
 
 test("fresh food for a later day is bought again in that day's order", async () => {
