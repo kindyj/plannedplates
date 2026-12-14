@@ -2189,7 +2189,7 @@ test("a session is only started for the account whose password was checked", asy
 function clientAnswering(message) {
   const seen = [];
   const fetch = async (url, init) => {
-    seen.push({ url: String(url), body: JSON.parse(init.body) });
+    seen.push({ url: String(url), headers: new Headers(init.headers), body: JSON.parse(init.body) });
     return new Response(JSON.stringify({ id: "msg_1", type: "message", role: "assistant", model: "stand-in", ...message }), {
       status: 200,
       headers: { "content-type": "application/json" },
@@ -2241,6 +2241,22 @@ test("a call that returns a whole answer is read the way the SDK's parse helper 
   assert.equal(seen[0].body.output_config.format.type, "json_schema");
 });
 
+test("each call asks for structured output and says so in its beta header", async () => {
+  const beta = async (answer, run) => {
+    const { client, seen } = clientAnswering(answer);
+    await run(client);
+    assert.equal(seen.length, 1);
+    return seen[0].headers.get("anthropic-beta");
+  };
+  const ideas = reply(JSON.stringify({ ideas: [] }), "end_turn");
+  const dinners = reply(JSON.stringify({ dinners: [] }), "end_turn");
+  const prices = reply(JSON.stringify({ items: [] }), "end_turn");
+  const both = "server-side-fallback-2026-07-01,structured-outputs-2025-12-15";
+  assert.equal(await beta(ideas, (client) => createSuggester({ client })({ onHand: "x", planned: [], favorites: [], saved: [], most: 3 })), both);
+  assert.equal(await beta(dinners, (client) => createSuggester({ client })({ tastes: "x", planned: [], most: 3 })), both);
+  assert.equal(await beta(prices, (client) => createPricer({ client })({ items: ["x"] })), "structured-outputs-2025-12-15");
+});
+
 test("a suggestion call that was cut short keeps its token use on the day's count, on every route that asks Claude", async () => {
   const person = await signUp();
   const { token } = person;
@@ -2282,15 +2298,18 @@ test("a suggestion call that was cut short keeps its token use on the day's coun
 
 test("a suggestion answer with every field past its limit, as 8,000 tokens can hold it, is tidied into what placing it accepts", async () => {
   const long = (n, c = "a") => c.repeat(n);
-  const dinner = (i) => ({
+  // The first dinner is past the count limits too; the rest stay small enough for 8,000 tokens.
+  const dinner = (i, n_ing = 3, n_steps = 2, step_len = 1500) => ({
     title: ` ${long(150)} ${i} `,
     servings: 0,
-    ingredients: Array.from({ length: 3 }, (_, n) => ({ quantity: n === 0 ? 1e9 : 2.5, unit: ` ${long(40)} `, name: ` ${long(150)}${n} `, section: "pantry" })),
-    steps: Array.from({ length: 2 }, () => ` ${long(1500)} `),
+    ingredients: Array.from({ length: n_ing }, (_, n) => ({ quantity: n === 0 ? 1e9 : 2.5, unit: ` ${long(40)} `, name: ` ${long(150)}${n} `, section: "pantry" })),
+    steps: Array.from({ length: n_steps }, () => ` ${long(step_len)} `),
   });
-  const { client } = clientAnswering(reply(JSON.stringify({ dinners: Array.from({ length: 7 }, (_, i) => dinner(i)) }), "end_turn"));
+  const { client } = clientAnswering(reply(JSON.stringify({ dinners: Array.from({ length: 9 }, (_, i) => (i === 0 ? dinner(i, 150, 70, 100) : dinner(i))) }), "end_turn"));
   const { ideas } = await createSuggester({ client })({ tastes: "anything", planned: [], most: 7 });
-  assert.equal(ideas.length, 7);
+  assert.equal(ideas.length, 7, "no more than were asked for");
+  assert.equal(ideas[0].ingredients.length, LIMITS.ingredientsPerRecipe);
+  assert.equal(ideas[0].steps.length, 50);
   assert.equal(ideas[0].servings, null, "an amount out of range is left unsaid, not made up");
   assert.equal(ideas[0].title.length, 120);
   assert.equal(ideas[0].ingredients[0].name.length, 120);
@@ -2301,4 +2320,26 @@ test("a suggestion answer with every field past its limit, as 8,000 tokens can h
   const placed = await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", from: "tastes", meals } });
   assert.equal(placed.status, 201, JSON.stringify(placed.body));
   assert.equal(placed.body.entries.length, 7);
+});
+
+test("a failure to record a cut-short call's token use does not replace its answer", async () => {
+  const person = await signUp();
+  await verify(person);
+  suggestAnswer = () => {
+    throw new AiError("The meal planner's answer was cut short. Try again.", { input_tokens: 31, output_tokens: 8000 });
+  };
+  db.exec("CREATE TRIGGER no_usage_writes BEFORE UPDATE ON ai_calls BEGIN SELECT RAISE(ABORT, 'usage write refused'); END");
+  const logged = [];
+  const error = console.error;
+  console.error = (...args) => void logged.push(args.join(" "));
+  try {
+    const answer = await call("POST", "/weeks/2026-12-07/suggest", { token: person.token, body: { on_hand: "lentils" } });
+    assert.equal(answer.status, 502);
+    assert.match(answer.body.error, /cut short/);
+  } finally {
+    console.error = error;
+    db.exec("DROP TRIGGER no_usage_writes");
+    suggestAnswer = null;
+  }
+  assert.ok(logged.some((line) => /usage not recorded/.test(line) && /usage write refused/.test(line)), "the write failure is logged");
 });
