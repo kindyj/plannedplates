@@ -7,7 +7,8 @@ import { after, before, test } from "node:test";
 import { createApp, LIMITS, TITLES_SQL } from "../server/app.js";
 import { buildOrders } from "../server/batches.js";
 import { recipesThatFit, recipesUsing, savedRecipeText } from "../server/ingredients.js";
-import { createSuggester, tidy, tidyPrices } from "../server/suggest.js";
+import Anthropic from "@anthropic-ai/sdk";
+import { AiError, createPricer, createSuggester, tidy, tidyPrices } from "../server/suggest.js";
 import { openDb } from "../server/db.js";
 
 // Drives the real HTTP API against an in-memory database, with email and the
@@ -720,12 +721,12 @@ test("the dinner call asks for as many dinners as are open, keeps the typed line
   const client = {
     beta: {
       messages: {
-        parse: async (params) => {
+        create: async (params) => {
           requests.push(params);
           return {
             stop_reason: "end_turn",
             usage: { input_tokens: 1, output_tokens: 2 },
-            parsed_output: { dinners: [dinner("Bean tacos"), dinner("Bean soup"), dinner("Bean chili")] },
+            content: [{ type: "text", text: JSON.stringify({ dinners: [dinner("Bean tacos"), dinner("Bean soup"), dinner("Bean chili")] }) }],
           };
         },
       },
@@ -1050,7 +1051,7 @@ test("a suggested meal is fitted to what a recipe may hold", () => {
     2,
   );
   assert.deepEqual(out.map((i) => i.title.length), [120, 4]);
-  assert.equal(out[0].servings, 4);
+  assert.equal(out[0].servings, null, "an amount out of range is left unsaid, as a recipe allows");
   assert.deepEqual(out[0].ingredients.map((r) => [r.quantity, r.unit.length, r.name]), [[null, 3, "rice"], [1, 20, "rice"]]);
   assert.deepEqual(out[0].steps, ["Cook."]);
 });
@@ -2182,4 +2183,122 @@ test("a session is only started for the account whose password was checked", asy
   const fresh = await signUp();
   assert.equal(sent.length, mails + 1);
   assert.equal((await call("GET", "/me", { token: fresh.token })).body.user.email, fresh.email);
+});
+
+// The real SDK client, with the network replaced by a stand-in that answers every request with `message`.
+function clientAnswering(message) {
+  const seen = [];
+  const fetch = async (url, init) => {
+    seen.push({ url: String(url), body: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ id: "msg_1", type: "message", role: "assistant", model: "stand-in", ...message }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  return { client: new Anthropic({ apiKey: "stand-in", fetch, maxRetries: 0 }), seen };
+}
+
+const reply = (text, stop_reason, output_tokens = 7) => ({
+  content: [{ type: "text", text }],
+  stop_reason,
+  usage: { input_tokens: 31, output_tokens },
+});
+
+test("an answer cut off at the token limit gives the cut-short message with the call's token use, for each kind of call", async () => {
+  const cut = reply('{"ideas":[{"saved":null,"missing":[],"title":"Len', "max_tokens", 8000);
+  const usage = { input_tokens: 31, output_tokens: 8000 };
+  const rejected = async (run, message) => {
+    const err = await run().then(
+      () => assert.fail("expected a refusal"),
+      (e) => e,
+    );
+    assert.ok(err instanceof AiError, `${err}`);
+    assert.match(err.message, message);
+    assert.deepEqual(err.usage, usage);
+  };
+  await rejected(() => createSuggester({ client: clientAnswering(cut).client })({ onHand: "lentils", planned: [], favorites: [], saved: [], most: 3 }), /cut short/);
+  await rejected(() => createSuggester({ client: clientAnswering(cut).client })({ tastes: "vegetarian", planned: [], most: 3 }), /cut short/);
+  await rejected(() => createPricer({ client: clientAnswering(cut).client })({ items: ["2 lb chicken"] }), /cut short/);
+
+  // The same when the stop reason says the answer ended but its text is not the answer asked for.
+  const broken = reply('{"ideas":[{"saved":null,', "end_turn", 12);
+  const err = await createSuggester({ client: clientAnswering(broken).client })({ onHand: "x", planned: [], favorites: [], saved: [], most: 3 }).catch((e) => e);
+  assert.ok(err instanceof AiError);
+  assert.deepEqual(err.usage, { input_tokens: 31, output_tokens: 12 });
+
+  // A refusal keeps its token use too.
+  const refused = await createPricer({ client: clientAnswering(reply("", "refusal", 3)).client })({ items: ["x"] }).catch((e) => e);
+  assert.ok(refused instanceof AiError);
+  assert.deepEqual(refused.usage, { input_tokens: 31, output_tokens: 3 });
+});
+
+test("a call that returns a whole answer is read the way the SDK's parse helper read it, with the structured-output header", async () => {
+  const { client, seen } = clientAnswering(reply(JSON.stringify({ items: [{ number: 1, price: 3.456, kind: "food" }] }), "end_turn", 5));
+  const out = await createPricer({ client })({ items: ["milk"] });
+  assert.deepEqual(out.items, [{ price: 3.46, kind: "food" }]);
+  assert.deepEqual(out.usage, { input_tokens: 31, output_tokens: 5 });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].body.output_config.format.type, "json_schema");
+});
+
+test("a suggestion call that was cut short keeps its token use on the day's count, on every route that asks Claude", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  const usage = { input_tokens: 31, output_tokens: 8000 };
+  const lastCall = (purpose) =>
+    db.prepare("SELECT input_tokens, output_tokens FROM ai_calls WHERE user_id = (SELECT id FROM users WHERE email = ?) AND purpose = ? ORDER BY id DESC LIMIT 1").get(person.email, purpose);
+
+  suggestAnswer = () => {
+    throw new AiError("The meal planner's answer was cut short. Try again.", usage);
+  };
+  try {
+    const onHand = await call("POST", "/weeks/2026-12-07/suggest", { token, body: { on_hand: "lentils" } });
+    assert.equal(onHand.status, 502);
+    assert.match(onHand.body.error, /cut short/);
+    assert.deepEqual({ ...lastCall("suggest") }, usage);
+
+    await call("POST", "/plan", { token, body: { date: "2026-12-10", slot: "lunch", title: "Soup" } });
+    const dinners = await call("POST", "/weeks/2026-12-07/suggest/dinners", { token, body: { tastes: "vegetarian", today: "2026-12-09" } });
+    assert.equal(dinners.status, 502);
+    assert.deepEqual({ ...lastCall("suggest") }, usage);
+  } finally {
+    suggestAnswer = null;
+  }
+
+  await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", title: "Quesadillas cut short" } });
+  whilePricing = () => {
+    throw new AiError("The price estimate was cut short. Try again.", usage);
+  };
+  try {
+    const priced = await call("POST", "/weeks/2026-12-07/orders/estimate", { token });
+    assert.equal(priced.status, 502);
+    assert.match(priced.body.error, /cut short/);
+    assert.deepEqual({ ...lastCall("price") }, usage);
+  } finally {
+    whilePricing = null;
+  }
+});
+
+test("a suggestion answer with every field past its limit, as 8,000 tokens can hold it, is tidied into what placing it accepts", async () => {
+  const long = (n, c = "a") => c.repeat(n);
+  const dinner = (i) => ({
+    title: ` ${long(150)} ${i} `,
+    servings: 0,
+    ingredients: Array.from({ length: 3 }, (_, n) => ({ quantity: n === 0 ? 1e9 : 2.5, unit: ` ${long(40)} `, name: ` ${long(150)}${n} `, section: "pantry" })),
+    steps: Array.from({ length: 2 }, () => ` ${long(1500)} `),
+  });
+  const { client } = clientAnswering(reply(JSON.stringify({ dinners: Array.from({ length: 7 }, (_, i) => dinner(i)) }), "end_turn"));
+  const { ideas } = await createSuggester({ client })({ tastes: "anything", planned: [], most: 7 });
+  assert.equal(ideas.length, 7);
+  assert.equal(ideas[0].servings, null, "an amount out of range is left unsaid, not made up");
+  assert.equal(ideas[0].title.length, 120);
+  assert.equal(ideas[0].ingredients[0].name.length, 120);
+
+  const { token } = await signUp();
+  const days = ["07", "08", "09", "10", "11", "12", "13"];
+  const meals = ideas.map(({ saved, missing, ...idea }, i) => ({ ...idea, recipe_id: null, date: `2026-12-${days[i]}`, slot: "dinner" }));
+  const placed = await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", from: "tastes", meals } });
+  assert.equal(placed.status, 201, JSON.stringify(placed.body));
+  assert.equal(placed.body.entries.length, 7);
 });

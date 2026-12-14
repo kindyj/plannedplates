@@ -1248,7 +1248,10 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       recordUsage(call, usage);
       res.json({ ideas: ideasOut(ideas, saved) });
     } catch (err) {
-      if (err instanceof AiError) throw new HttpError(502, err.message);
+      if (err instanceof AiError) {
+        if (err.usage) recordUsage(call, err.usage);
+        throw new HttpError(502, err.message);
+      }
       throw err;
     }
   });
@@ -1273,7 +1276,10 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       recordUsage(call, usage);
       res.json({ ideas: ideasOut(ideas, []).slice(0, most) });
     } catch (err) {
-      if (err instanceof AiError) throw new HttpError(502, err.message);
+      if (err instanceof AiError) {
+        if (err.usage) recordUsage(call, err.usage);
+        throw new HttpError(502, err.message);
+      }
       throw err;
     }
   });
@@ -1527,7 +1533,10 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       });
       res.json({ estimated: saved.length });
     } catch (err) {
-      if (err instanceof AiError) throw new HttpError(502, err.message);
+      if (err instanceof AiError) {
+        if (err.usage) recordUsage(call, err.usage);
+        throw new HttpError(502, err.message);
+      }
       throw err;
     }
   });
