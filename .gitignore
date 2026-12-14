@@ -16,3 +16,6 @@ data/
 
 .DS_Store
 npm-debug.*
+
+# Git worktrees that agent runs create inside the checkout.
+.claude/worktrees/
