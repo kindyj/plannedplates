@@ -1788,7 +1788,7 @@ test("the orders response marks the lines an order already placed holds, and the
 test("a line for fresh food on several days is covered only when a placed order holds every one of its days", async () => {
   const { token } = await signUp();
   const orders = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
-  const lines = async () => (await orders()).orders.map((o) => [o.items.map((i) => [i.label, i.covered]), o.total, o.short]);
+  const lines = async () => (await orders()).orders.map((o) => [o.items.map((i) => [i.label, i.covered]), o.total, o.short, o.days]);
   const plan = async (date, title, ingredients_text) => {
     const recipe = (await call("POST", "/recipes", { token, body: { title, ingredients_text } })).body.recipe;
     await call("POST", "/plan", { token, body: { date, slot: "dinner", recipe_id: recipe.id, title } });
@@ -1803,11 +1803,30 @@ test("a line for fresh food on several days is covered only when a placed order 
   // Steak in another unit on the two days the orders hold: one line, covered.
   await plan("2026-12-07", "Monday salad", "8 oz steak");
   await plan("2026-12-08", "Tuesday salad", "8 oz steak");
-  assert.deepEqual(await lines(), [[[["16 oz steak", true]], 0, true]]);
+  assert.deepEqual(await lines(), [[[["16 oz steak", true]], 0, true, []]]);
 
   // A third day no order holds makes it a purchase still to place, offered with its total.
   await plan("2026-12-09", "Wednesday salad", "8 oz steak");
-  assert.deepEqual(await lines(), [[[["24 oz steak", false]], 40, false]]);
+  assert.deepEqual(await lines(), [[[["24 oz steak", false]], 40, false, ["2026-12-09"]]]);
+});
+
+test("a line for fresh food is not covered when an uncovered day comes before a covered one", async () => {
+  const { token } = await signUp();
+  const orders = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const lines = async () => (await orders()).orders.map((o) => [o.items.map((i) => [i.label, i.covered]), o.total, o.short, o.days]);
+  const plan = async (date, title, ingredients_text) => {
+    const recipe = (await call("POST", "/recipes", { token, body: { title, ingredients_text } })).body.recipe;
+    await call("POST", "/plan", { token, body: { date, slot: "dinner", recipe_id: recipe.id, title } });
+  };
+  await call("PUT", "/items/fact", { token, body: { name: "steak", price: 40, kind: "food" } });
+  await plan("2026-12-08", "Tuesday steak", "1 lb steak");
+  const first = (await orders()).orders;
+  await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: first.flatMap((o) => o.items.flatMap((i) => i.keys)), placed: true } });
+
+  // Steak in another unit on Monday, which no order holds, and on Tuesday, which one does.
+  await plan("2026-12-07", "Monday salad", "8 oz steak");
+  await plan("2026-12-08", "Tuesday salad", "8 oz steak");
+  assert.deepEqual(await lines(), [[[["16 oz steak", false]], 40, false, ["2026-12-07"]]]);
 });
 
 test("fresh food for a later day is bought again in that day's order", async () => {
