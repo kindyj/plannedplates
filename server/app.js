@@ -44,6 +44,8 @@ export const LIMITS = {
   titlesLookedBack: 1000,
 };
 
+// SQLite's extended result code for a unique constraint that failed.
+const SQLITE_CONSTRAINT_UNIQUE = 2067;
 const VERIFY_HOURS = 48;
 const RESET_HOURS = 1;
 const MINUTES_15 = 15 * 60 * 1000;
@@ -247,13 +249,24 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     }
     const passwordHash = await hashPassword(body.password);
     // The session is made with the account, before anything is waited for.
-    const { user, token } = transaction(db, () => {
-      const household = db.prepare("INSERT INTO households DEFAULT VALUES RETURNING id").get();
-      const user = db
-        .prepare("INSERT INTO users (household_id, email, password_hash) VALUES (?, ?, ?) RETURNING *")
-        .get(household.id, body.email, passwordHash);
-      return { user, token: startSession(user) };
-    });
+    // Two sign-ups for one address at the same moment both pass the check
+    // above; the second is refused by the table's unique address.
+    let made;
+    try {
+      made = transaction(db, () => {
+        const household = db.prepare("INSERT INTO households DEFAULT VALUES RETURNING id").get();
+        const user = db
+          .prepare("INSERT INTO users (household_id, email, password_hash) VALUES (?, ?, ?) RETURNING *")
+          .get(household.id, body.email, passwordHash);
+        return { user, token: startSession(user) };
+      });
+    } catch (err) {
+      if (err.errcode === SQLITE_CONSTRAINT_UNIQUE && /users\.email/.test(err.message)) {
+        throw new HttpError(409, "That email already has an account. Sign in instead.");
+      }
+      throw err;
+    }
+    const { user, token } = made;
     const answer = { token, user: publicUser(user) };
     await sendQuietly(sendVerification(user));
     res.status(201).json(answer);
@@ -268,7 +281,10 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       throw new HttpError(401, "Wrong email or password.");
     }
     signInByEmail.clear(body.email);
-    res.json({ token: startSession(user), user: publicUser(user) });
+    const token = startSession(user);
+    // The answer is built from the row as it is now: the person may have changed
+    // household while the password was checked.
+    res.json({ token, user: publicUser(db.prepare("SELECT * FROM users WHERE id = ?").get(user.id)) });
   });
 
   api.post("/auth/verify", (req, res) => {
@@ -1189,14 +1205,10 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     });
   }
 
-  // Written to the call as it was counted: the row for this person, not yet filled in.
+  // Written to the call as it was counted. Call ids are never reused, so the id
+  // alone names it, also when its maker has since deleted their account.
   function recordUsage(call, usage) {
-    db.prepare("UPDATE ai_calls SET input_tokens = ?, output_tokens = ? WHERE id = ? AND user_id = ? AND input_tokens = 0 AND output_tokens = 0").run(
-      usage.input_tokens,
-      usage.output_tokens,
-      call.id,
-      call.user_id,
-    );
+    db.prepare("UPDATE ai_calls SET input_tokens = ?, output_tokens = ? WHERE id = ?").run(usage.input_tokens, usage.output_tokens, call.id);
   }
 
   // What a call that was made but gave no answer is answered with. The tokens it
