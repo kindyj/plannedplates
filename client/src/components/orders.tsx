@@ -36,6 +36,9 @@ export function OrdersView({ week }: { week: string }) {
 
   if (data === null) return error ? <Notice text={error} danger /> : <Loading />;
 
+  // An order made only of lines a placed order holds has nothing left to place.
+  const toPlace = data.orders.filter((order) => order.items.some((item) => !item.covered));
+  const held = data.orders.flatMap((order) => (order.items.some((item) => !item.covered) ? [] : order.items));
   const nothing = data.orders.length === 0 && data.ordered.length === 0;
   return (
     <>
@@ -63,7 +66,7 @@ export function OrdersView({ week }: { week: string }) {
         </Card>
       )}
 
-      {data.orders.map((order, index) => (
+      {toPlace.map((order, index) => (
         <Card key={order.items[0].key}>
           <View>
             <Label>
@@ -72,22 +75,35 @@ export function OrdersView({ week }: { week: string }) {
             {order.days.length > 0 && <Body muted>Food for {daysOf(order.days)}</Body>}
           </View>
           {order.short && <Notice text={`Under the ${dollars(data.minimum)} needed for free delivery.`} />}
-          {order.items.map((item) => (
-            <ItemRow
-              // A new price or kind from the server starts the editor afresh.
-              key={`${item.key} ${item.price} ${item.kind}`}
-              item={item}
-              open={editing === item.key}
-              onOpen={() => setEditing(editing === item.key ? null : item.key)}
-              onSave={(change) => {
-                setEditing(null);
-                return run(() => api('PUT', '/items/fact', { name: item.name, ...change }));
-              }}
-            />
-          ))}
+          {order.items.map((item) =>
+            item.covered ? (
+              <HeldRow key={item.key} item={item} />
+            ) : (
+              <ItemRow
+                // A new price or kind from the server starts the editor afresh.
+                key={`${item.key} ${item.price} ${item.kind}`}
+                item={item}
+                open={editing === item.key}
+                onOpen={() => setEditing(editing === item.key ? null : item.key)}
+                onSave={(change) => {
+                  setEditing(null);
+                  return run(() => api('PUT', '/items/fact', { name: item.name, ...change }));
+                }}
+              />
+            ),
+          )}
           <Button title="Mark as ordered" kind="quiet" busy={busy} onPress={() => place(order.items, true)} />
         </Card>
       ))}
+
+      {held.length > 0 && (
+        <Card>
+          <Label>Already ordered</Label>
+          {held.map((item) => (
+            <HeldRow key={item.key} item={item} />
+          ))}
+        </Card>
+      )}
 
       {data.ordered.length > 0 && (
         <Card>
@@ -102,6 +118,16 @@ export function OrdersView({ week }: { week: string }) {
         </Card>
       )}
     </>
+  );
+}
+
+// A line an order already placed holds: shown with no price, as it adds nothing to its order.
+function HeldRow({ item }: { item: OrderItem }) {
+  return (
+    <View style={ui.between}>
+      <Body muted>{item.label}</Body>
+      <Body muted>already ordered</Body>
+    </View>
   );
 }
 

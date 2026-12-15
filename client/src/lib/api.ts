@@ -54,7 +54,8 @@ export type Every = 1 | 2 | 4;
 export type Staple = { id: number; name: string; section: string; every: Every; checked: boolean; skipped: boolean };
 // A line of the week's list as it is ordered. price_set means the person gave the price.
 // keys are the list lines it stands for, which is what marking it as ordered sends.
-export type OrderItem = { key: string; keys: string[]; name: string; label: string; day: string | null; price: number | null; price_set: boolean; kind: 'food' | 'household' };
+// covered means an order already placed holds it, so it counts as nothing in its order's total.
+export type OrderItem = { key: string; keys: string[]; name: string; label: string; day: string | null; price: number | null; price_set: boolean; kind: 'food' | 'household'; covered: boolean };
 export type Orders = {
   minimum: number;
   // How many different things have no price or kind yet.
