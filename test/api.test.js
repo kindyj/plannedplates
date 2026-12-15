@@ -2684,6 +2684,8 @@ test("a price estimate is not saved once the session that asked has ended", asyn
   clock += 16 * 60_000;
   const person = await signUp();
   await verify(person);
+  // A second session, so that ending the first is not the same as having no session at all.
+  assert.equal((await call("POST", "/auth/signin", { body: { email: person.email, password: PASSWORD } })).status, 200);
   await call("POST", "/plan", { token: person.token, body: { date: "2026-12-07", slot: "dinner", title: "Halibut" } });
   const household = db.prepare("SELECT household_id AS id FROM users WHERE email = ?").get(person.email).id;
   const facts = () => db.prepare("SELECT count(*) AS n FROM item_facts WHERE household_id = ?").get(household).n;
