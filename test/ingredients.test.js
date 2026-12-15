@@ -66,3 +66,20 @@ test("the same food in different units stays on separate lines", () => {
   ]);
   assert.equal(list.length, 2);
 });
+
+test("a dish named for a food is shelved by its last food word", () => {
+  assert.equal(guessSection("Garlic bread"), "bakery");
+  assert.equal(guessSection("corn tortillas"), "bakery");
+  assert.equal(guessSection("garlic butter"), "dairy");
+  assert.equal(guessSection("butter lettuce"), "produce");
+  assert.equal(guessSection("cream of mushroom soup"), "pantry");
+  assert.equal(guessSection("sweet potato"), "produce");
+  assert.equal(guessSection("chicken breast"), "meat");
+});
+
+test("a head is a unit, and romaine is produce", () => {
+  assert.deepEqual(parseIngredientLine("1 head romaine"), { quantity: 1, unit: "head", name: "romaine", section: "produce" });
+  assert.deepEqual(parseIngredientLine("2 heads cauliflower"), { quantity: 2, unit: "head", name: "cauliflower", section: "produce" });
+  assert.equal(parseIngredientLine("1 head of lettuce").name, "lettuce");
+  assert.equal(guessSection("romaine"), "produce");
+});
