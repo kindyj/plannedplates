@@ -1412,6 +1412,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     price: item.price,
     price_set: item.price_set,
     kind: item.kind,
+    covered: item.covered === true,
   });
 
   api.get("/weeks/:start/orders", (req, res) => {
