@@ -109,13 +109,34 @@ const tagged = (text) => text.replace(/\s+/g, " ").trim().replaceAll("<", "&lt;"
 const dinnerRequest = ({ tastes, planned }) =>
   [`<tastes>\n${tagged(tastes)}\n</tastes>`, `<planned>\n${planned.map((meal) => `- ${tagged(meal.title)}`).join("\n") || "(nothing)"}\n</planned>`].join("\n\n");
 
-export class AiError extends Error {}
+// `usage` is the token count of a call that was made but gave no answer
+// (refused, cut short), so the caller can still record it.
+export class AiError extends Error {
+  constructor(message, usage = null) {
+    super(message);
+    this.usage = usage;
+  }
+}
 
-// The SDK's parse helper reads the answer before returning it, and raises this
-// when it cannot, which is what an answer cut off part-way looks like. Its
-// other errors of the same class (a missing key, a refused request size) are
-// faults to see in the log, not to describe to the person.
-const unreadable = (err) => err instanceof Anthropic.AnthropicError && err.message.startsWith("Failed to parse structured output");
+// Sent with every call that asks for structured output; the SDK's own parse
+// helper adds it, and this file reads the answer itself (see `answerOf`).
+const STRUCTURED_OUTPUT_BETA = "structured-outputs-2025-12-15";
+
+// Reads a message as the structured answer it was asked for. Done here rather
+// than by the SDK's parse helper, which throws on an answer cut off part-way
+// and so loses the message and its token counts.
+function answerOf(response, format, { declined, cutShort, empty = cutShort }) {
+  const usage = { input_tokens: response.usage.input_tokens, output_tokens: response.usage.output_tokens };
+  if (response.stop_reason === "refusal") throw new AiError(declined, usage);
+  if (response.stop_reason === "max_tokens") throw new AiError(cutShort, usage);
+  const block = response.content.find((part) => part.type === "text");
+  if (!block) throw new AiError(empty, usage);
+  try {
+    return { answer: format.parse(block.text), usage };
+  } catch {
+    throw new AiError(cutShort, usage);
+  }
+}
 
 // Fits the model's answer to what a recipe may hold, so that one overlong
 // title or odd amount cannot stop the person saving the meals they picked.
@@ -125,12 +146,12 @@ export function tidy(ideas, most) {
       saved: idea.saved,
       missing: idea.missing,
       title: idea.title.trim().slice(0, 120),
-      servings: idea.servings >= 1 && idea.servings <= 100 ? idea.servings : 4,
+      servings: idea.servings >= 1 && idea.servings <= 100 ? idea.servings : null,
       ingredients: idea.ingredients
         .map((row) => ({
           quantity: row.quantity != null && row.quantity > 0 && row.quantity <= 100_000 ? row.quantity : null,
           unit: row.unit.trim().slice(0, 20),
-          name: row.name.trim().slice(0, 100),
+          name: row.name.trim().slice(0, 120),
           section: row.section,
           on_hand: row.on_hand,
         }))
@@ -150,10 +171,10 @@ export function createSuggester({ client = new Anthropic(), model = "claude-opus
   async function ask({ system, request, format, cutShort }) {
     let response;
     try {
-      response = await client.beta.messages.parse({
+      response = await client.beta.messages.create({
         model,
         max_tokens: 8000,
-        betas: ["server-side-fallback-2026-07-01"],
+        betas: ["server-side-fallback-2026-07-01", STRUCTURED_OUTPUT_BETA],
         fallbacks: "default",
         system,
         messages: [{ role: "user", content: request }],
@@ -162,17 +183,9 @@ export function createSuggester({ client = new Anthropic(), model = "claude-opus
     } catch (err) {
       if (err instanceof Anthropic.RateLimitError) throw new AiError("The meal planner is busy. Try again in a minute.");
       if (err instanceof Anthropic.APIError) throw new AiError("The meal planner could not be reached. Try again.");
-      if (unreadable(err)) throw new AiError(cutShort);
       throw err;
     }
-
-    const usage = {
-      input_tokens: response.usage.input_tokens,
-      output_tokens: response.usage.output_tokens,
-    };
-    if (response.stop_reason === "refusal") throw new AiError("The meal planner declined that request.");
-    if (response.stop_reason === "max_tokens" || !response.parsed_output) throw new AiError(cutShort);
-    return { answer: response.parsed_output, usage };
+    return answerOf(response, format, { declined: "The meal planner declined that request.", cutShort });
   }
 
   return async function suggest({ onHand, tastes, planned, favorites, saved, most }) {
@@ -238,24 +251,25 @@ export function tidyPrices(answers, count) {
 // model is used. It has no server-side fallback.
 export function createPricer({ client = new Anthropic(), model = "claude-haiku-5-5" } = {}) {
   return async function price({ items }) {
+    const format = betaZodOutputFormat(Prices);
     let response;
     try {
-      response = await client.beta.messages.parse({
+      response = await client.beta.messages.create({
         model,
         // Room for every item asked about and the model's thinking.
         max_tokens: 16000,
+        betas: [STRUCTURED_OUTPUT_BETA],
         system: PRICE_SYSTEM,
         messages: [{ role: "user", content: `<items>\n${items.map((label, i) => `${i + 1}. ${label}`).join("\n")}\n</items>` }],
-        output_config: { effort: "low", format: betaZodOutputFormat(Prices) },
+        output_config: { effort: "low", format },
       });
     } catch (err) {
       if (err instanceof Anthropic.RateLimitError) throw new AiError("Price estimates are busy. Try again in a minute.");
       if (err instanceof Anthropic.APIError) throw new AiError("Price estimates could not be reached. Try again.");
-      if (unreadable(err)) throw new AiError("The price estimate was cut short. Try again.");
       throw err;
     }
-    const usage = { input_tokens: response.usage.input_tokens, output_tokens: response.usage.output_tokens };
-    if (response.stop_reason === "refusal" || !response.parsed_output) throw new AiError("Prices could not be estimated for this list.");
-    return { items: tidyPrices(response.parsed_output.items, items.length), usage };
+    const unestimated = "Prices could not be estimated for this list.";
+    const { answer, usage } = answerOf(response, format, { declined: unestimated, cutShort: "The price estimate was cut short. Try again.", empty: unestimated });
+    return { items: tidyPrices(answer.items, items.length), usage };
   };
 }

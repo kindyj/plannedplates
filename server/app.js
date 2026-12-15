@@ -142,6 +142,8 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   const signInByEmail = createThrottle({ limit: 10, windowMs: MINUTES_15, now });
   const authByAddress = createThrottle({ limit: 40, windowMs: MINUTES_15, now });
   const mailByAddress = createThrottle({ limit: 6, windowMs: MINUTES_15, now });
+  // Reachable so that a test can see what the hourly tidy forgets.
+  app.throttles = { signInByEmail, authByAddress, mailByAddress };
 
   app.use((req, res, next) => {
     res.set("X-Content-Type-Options", "nosniff");
@@ -1002,17 +1004,25 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
 
   // What is kept only for a while is forgotten on a timer too, so that nothing
   // depends on someone using the site: old invitations, and the throttles' keys
-  // (which include invited addresses). Returns a function that stops it.
-  // The timer does not keep the process alive.
+  // (which include invited addresses). startTidying returns a function that
+  // stops it. The timer does not keep the process alive.
   function tidy() {
     forgetOldInvitations();
     for (const throttle of [signInByEmail, authByAddress, mailByAddress]) throttle.prune();
   }
-  app.tidy = tidy;
-  app.startTidying = (every = HOUR_MS, repeat = setInterval) => {
-    const timer = repeat(tidy, every);
+  app.startTidying = (every = HOUR_MS, repeat = setInterval, stopRepeating = clearInterval) => {
+    const timer = repeat(() => {
+      // An error here (a locked database, a disk error) would end the process
+      // from inside a timer. Carrying on loses nothing: the next tick, and the
+      // next read of a household, forget the same things.
+      try {
+        tidy();
+      } catch (err) {
+        console.error("tidy failed:", err.message);
+      }
+    }, every);
     timer.unref?.();
-    return () => clearInterval(timer);
+    return () => stopRepeating(timer);
   };
 
   function invitationFor(token) {
@@ -1189,6 +1199,20 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     );
   }
 
+  // What a call that was made but gave no answer is answered with. The tokens it
+  // used are recorded first; a failure to record them goes to the log and does
+  // not replace the answer the person is owed.
+  function unansweredCall(call, err) {
+    if (err.usage) {
+      try {
+        recordUsage(call, err.usage);
+      } catch (writeErr) {
+        console.error("usage not recorded:", writeErr);
+      }
+    }
+    return new HttpError(502, err.message);
+  }
+
   // The household's saved recipes that use something on hand, the best
   // matches first, as many as one call is told about. The search reads the
   // names of a fixed number of ingredient rows, newest recipes first, so its
@@ -1264,7 +1288,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       recordUsage(call, usage);
       res.json({ ideas: ideasOut(ideas, saved) });
     } catch (err) {
-      if (err instanceof AiError) throw new HttpError(502, err.message);
+      if (err instanceof AiError) throw unansweredCall(call, err);
       throw err;
     }
   });
@@ -1289,7 +1313,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       recordUsage(call, usage);
       res.json({ ideas: ideasOut(ideas, []).slice(0, most) });
     } catch (err) {
-      if (err instanceof AiError) throw new HttpError(502, err.message);
+      if (err instanceof AiError) throw unansweredCall(call, err);
       throw err;
     }
   });
@@ -1543,7 +1567,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       });
       res.json({ estimated: saved.length });
     } catch (err) {
-      if (err instanceof AiError) throw new HttpError(502, err.message);
+      if (err instanceof AiError) throw unansweredCall(call, err);
       throw err;
     }
   });

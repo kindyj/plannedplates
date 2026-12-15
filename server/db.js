@@ -29,12 +29,13 @@ CREATE TABLE IF NOT EXISTS invitations (
   email TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
-  -- 1 once it is accepted or withdrawn, when the person who sent it changes
-  -- household, or when an account is deleted that had its address (its email
-  -- is then emptied). The row is deleted a day after it was sent once it is
-  -- closed or out of date; until then it counts as one of the sender's
-  -- invitations of the day, and it moves with the sender when they change
-  -- household.
+  -- 1 once it is accepted or withdrawn, when a newer invitation to the same
+  -- address replaces it, when its email could not be sent, when the person who
+  -- sent it changes household, or when an account is deleted that had its
+  -- address (its email is then emptied). The row is deleted a day after it
+  -- was sent once it is closed or out of date; until then it counts as one of
+  -- the sender's invitations of the day, and it moves with the sender when
+  -- they change household.
   closed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS users_household ON users(household_id);
@@ -217,11 +218,15 @@ CREATE INDEX IF NOT EXISTS extras_entry ON grocery_extras(entry_id) WHERE entry_
 
 
 // Adding the column and filling it are one transaction, so a column that is
-// there has been filled. Another process opening the same database waits for
-// the write lock and then finds the column present.
+// there has been filled. A column that is already there takes no lock, so a
+// normal start does not wait for another writer. When one is missing, the lock
+// is taken and the column looked for again, because another process opening the
+// same database may have added it while this one waited.
 export function addColumn(db, table, column, definition, fill) {
+  const has = () => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
+  if (has()) return;
   transaction(db, () => {
-    if (db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)) return;
+    if (has()) return;
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
     // Fills the new column for the rows already there, once.
     if (fill) db.exec(fill);
