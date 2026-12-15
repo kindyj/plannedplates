@@ -9,7 +9,8 @@ import { buildOrders } from "../server/batches.js";
 import { recipesThatFit, recipesUsing, savedRecipeText } from "../server/ingredients.js";
 import Anthropic from "@anthropic-ai/sdk";
 import { AiError, createPricer, createSuggester, tidy, tidyPrices } from "../server/suggest.js";
-import { openDb } from "../server/db.js";
+import { createThrottle } from "../server/throttle.js";
+import { addColumn, openDb } from "../server/db.js";
 
 // Drives the real HTTP API against an in-memory database, with email and the
 // meal planner replaced by stand-ins.
@@ -2239,7 +2240,7 @@ test("deleting an account in a shared household keeps the day's count and forget
   // The same deletion asked twice at once does it once.
   const dee = await signUp();
   const twice = await Promise.all([1, 2].map(() => call("DELETE", "/account", { token: dee.token, body: { password: PASSWORD } })));
-  assert.deepEqual(twice.map((r) => r.status), [200, 200]);
+  assert.deepEqual(twice.map((r) => r.status).sort(), [200, 401]);
 });
 
 test("a session is only started for the account whose password was checked", async () => {
@@ -2262,6 +2263,219 @@ test("a session is only started for the account whose password was checked", asy
   const fresh = await signUp();
   assert.equal(sent.length, mails + 1);
   assert.equal((await call("GET", "/me", { token: fresh.token })).body.user.email, fresh.email);
+});
+
+test("account deletion answers 401 when the asking session has ended while the password was checked", async () => {
+  clock += 16 * 60_000;
+  const exists = (person) => db.prepare("SELECT count(*) AS n FROM users WHERE email = ?").get(person.email).n;
+
+  // Signed out meanwhile.
+  const out = await signUp();
+  const deleting = call("DELETE", "/account", { token: out.token, body: { password: PASSWORD } });
+  await new Promise((done) => setTimeout(done, 30));
+  assert.equal((await call("POST", "/auth/signout", { token: out.token })).status, 200);
+  assert.equal((await deleting).status, 401);
+  assert.equal(exists(out), 1);
+
+  // A password reset completes meanwhile: it ends every session of the account, as /auth/reset does.
+  const reset = await signUp();
+  const deletingAgain = call("DELETE", "/account", { token: reset.token, body: { password: PASSWORD } });
+  await new Promise((done) => setTimeout(done, 30));
+  db.prepare("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = ?)").run(reset.email);
+  assert.equal((await deletingAgain).status, 401);
+  assert.equal(exists(reset), 1);
+});
+
+test("deleting an account keeps the rows of invitations sent to its address, without the address", async () => {
+  clock += 16 * 60_000;
+  const [ann, ben] = [await signUp(), await signUp()];
+  await verify(ann);
+  assert.equal((await call("POST", "/household/invitations", { token: ann.token, body: { email: ben.email } })).status, 201);
+  const rows = () => db.prepare("SELECT email, closed FROM invitations WHERE invited_by = (SELECT id FROM users WHERE email = ?)").all(ann.email);
+  assert.equal((await call("DELETE", "/account", { token: ben.token, body: { password: PASSWORD } })).status, 200);
+  assert.deepEqual(rows().map((row) => ({ ...row })), [{ email: "", closed: 1 }]);
+});
+
+// Invitation rows made straight in the database, to see what is forgotten.
+function invitationRows(database, now, { household, sender }) {
+  const add = (name, createdAgo, expiresIn, closed) =>
+    database
+      .prepare("INSERT INTO invitations (token_hash, household_id, invited_by, email, created_at, expires_at, closed) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(`${name}-${household}-${sender}`, household, sender, `${name}@example.com`, now - createdAgo, now + expiresIn, closed);
+  const DAY = 86_400_000;
+  add("closed-old", 2 * DAY, 5 * DAY, 1); // forgotten although not out of date
+  add("expired-old", 9 * DAY, -2 * DAY, 0); // forgotten
+  add("closed-today", 3_600_000, 5 * DAY, 1); // kept to count the day's invitations
+  add("expired-today", 2 * DAY, -3_600_000, 0); // created over a day ago and out of date: forgotten
+  add("open-old", 2 * DAY, 5 * DAY, 0); // still open: kept
+}
+const heldNames = (database) => database.prepare("SELECT email FROM invitations ORDER BY email").all().map((r) => r.email.split("@")[0]);
+
+let householdsMade = 0;
+function twoHouseholds(database) {
+  const tag = ++householdsMade;
+  const make = (email) => {
+    const household = database.prepare("INSERT INTO households DEFAULT VALUES RETURNING id").get().id;
+    const sender = database.prepare("INSERT INTO users (household_id, email, password_hash) VALUES (?, ?, 'x') RETURNING id").get(household, email).id;
+    return { household, sender };
+  };
+  return [make(`seeded-a${tag}@example.com`), make(`seeded-b${tag}@example.com`)];
+}
+
+test("old invitations of every household and sender are forgotten when a household is read or an invitation sent", async () => {
+  clock += 16 * 60_000;
+  const [ann, ben] = [await signUp(), await signUp()];
+  await verify(ann);
+  const [other] = twoHouseholds(db);
+  invitationRows(db, clock, other);
+  assert.equal(heldNames(db).length >= 5, true);
+
+  await call("GET", "/household", { token: ben.token });
+  const left = heldNames(db).filter((name) => ["closed-old", "expired-old", "expired-today", "closed-today", "open-old"].includes(name));
+  assert.deepEqual(left, ["closed-today", "open-old"]);
+
+  // The same when one is sent.
+  db.prepare("DELETE FROM invitations").run();
+  invitationRows(db, clock, other);
+  assert.equal((await call("POST", "/household/invitations", { token: ann.token, body: { email: "someone@example.org" } })).status, 201);
+  assert.deepEqual(heldNames(db).filter((name) => name !== "someone"), ["closed-today", "open-old"]);
+});
+
+test("old invitations are forgotten when the server starts", () => {
+  const database = openDb(":memory:");
+  const [one, two] = twoHouseholds(database);
+  const time = Date.parse("2026-12-09T12:00:00Z");
+  invitationRows(database, time, one);
+  invitationRows(database, time, two);
+  createApp({ db: database, mailer: { send: async () => {} }, publicUrl: "http://plates.test", now: () => time });
+  assert.deepEqual(heldNames(database), ["closed-today", "closed-today", "open-old", "open-old"]);
+});
+
+test("old invitations are forgotten on a timer that does not keep the process alive", () => {
+  const database = openDb(":memory:");
+  const [one] = twoHouseholds(database);
+  let time = Date.parse("2026-12-09T12:00:00Z");
+  const app = createApp({ db: database, mailer: { send: async () => {} }, publicUrl: "http://plates.test", now: () => time });
+  invitationRows(database, time, one);
+  assert.equal(heldNames(database).length, 5);
+
+  const timers = [];
+  const stop = app.startTidying(undefined, (fn, every) => {
+    const timer = { fn, every, unref() { this.unreffed = true; } };
+    timers.push(timer);
+    return timer;
+  });
+  assert.deepEqual([timers.length, timers[0].every, timers[0].unreffed], [1, 3_600_000, true]);
+  // Nothing runs until the timer does.
+  assert.equal(heldNames(database).length, 5);
+  timers[0].fn();
+  assert.deepEqual(heldNames(database), ["closed-today", "open-old"]);
+
+  // Later, the closed one is a day old too and is forgotten; the open one is still held.
+  time += 23 * 3_600_000;
+  timers[0].fn();
+  assert.deepEqual(heldNames(database), ["open-old"]);
+  stop();
+});
+
+test("the stop function clears the timer it started", () => {
+  const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test" });
+  const timer = { unref() {} };
+  const cleared = [];
+  const stop = app.startTidying(undefined, () => timer, (t) => cleared.push(t));
+  assert.deepEqual(cleared, []);
+  stop();
+  assert.deepEqual(cleared, [timer]);
+  // With the real timer, stopping it leaves nothing to wait for.
+  app.startTidying()();
+});
+
+test("the timer's callback forgets the throttles' old keys", async () => {
+  const time = { now: Date.parse("2026-12-09T12:00:00Z") };
+  const database = openDb(":memory:");
+  const app = createApp({ db: database, mailer: { send: async () => {} }, publicUrl: "http://plates.test", now: () => time.now });
+  const timers = [];
+  app.startTidying(undefined, (fn) => {
+    timers.push(fn);
+    return {};
+  }, () => {});
+  const { signInByEmail, authByAddress, mailByAddress } = app.throttles;
+  for (const throttle of [signInByEmail, authByAddress, mailByAddress]) throttle.take("someone@example.org");
+  timers[0]();
+  for (const throttle of [signInByEmail, authByAddress, mailByAddress]) assert.equal(throttle.size(), 1, "still inside its window");
+  time.now += 16 * 60_000;
+  timers[0]();
+  for (const throttle of [signInByEmail, authByAddress, mailByAddress]) assert.equal(throttle.size(), 0, "past its window");
+});
+
+test("a tidy that fails is logged and does not escape the timer's callback", () => {
+  const database = openDb(":memory:");
+  const app = createApp({ db: database, mailer: { send: async () => {} }, publicUrl: "http://plates.test" });
+  const timers = [];
+  app.startTidying(undefined, (fn) => {
+    timers.push(fn);
+    return {};
+  }, () => {});
+  database.exec("DROP TABLE invitations");
+  const error = console.error;
+  const logged = [];
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    assert.doesNotThrow(() => timers[0]());
+  } finally {
+    console.error = error;
+  }
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /tidy failed/);
+});
+
+test("a throttle forgets keys whose window is over when it is pruned", () => {
+  let time = 1_000;
+  const throttle = createThrottle({ limit: 2, windowMs: 100, now: () => time });
+  throttle.take("a@example.com");
+  time += 50;
+  throttle.take("b@example.com");
+  throttle.prune();
+  assert.equal(throttle.size(), 2);
+  time += 60;
+  throttle.prune();
+  assert.equal(throttle.size(), 1);
+  time += 100;
+  throttle.prune();
+  assert.equal(throttle.size(), 0);
+});
+
+test("a column is added and filled together, or not at all", () => {
+  const database = new DatabaseSync(":memory:");
+  database.exec("CREATE TABLE things (id INTEGER PRIMARY KEY); INSERT INTO things DEFAULT VALUES;");
+  assert.throws(() => addColumn(database, "things", "size", "INTEGER", "UPDATE things SET missing_column = 1"));
+  assert.equal(database.prepare("PRAGMA table_info(things)").all().some((c) => c.name === "size"), false);
+
+  // Tried again, it is added and filled.
+  addColumn(database, "things", "size", "INTEGER", "UPDATE things SET size = 7");
+  assert.equal(database.prepare("SELECT size FROM things").get().size, 7);
+  // Already there: left as it is.
+  addColumn(database, "things", "size", "INTEGER", "UPDATE things SET size = 9");
+  assert.equal(database.prepare("SELECT size FROM things").get().size, 7);
+});
+
+test("opening a database that already has every column takes no write lock", () => {
+  const dir = mkdtempSync(join(tmpdir(), "plates-db-"));
+  const path = join(dir, "plates.db");
+  const first = openDb(path);
+  first.close();
+  const writer = new DatabaseSync(path);
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    const started = Date.now();
+    const second = openDb(path);
+    assert.ok(Date.now() - started < 2000, "did not wait for the writer");
+    second.close();
+  } finally {
+    writer.exec("ROLLBACK");
+    writer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // The real SDK client, with the network replaced by a stand-in that answers every request with `message`.
