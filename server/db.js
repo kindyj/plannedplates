@@ -100,8 +100,10 @@ CREATE TABLE IF NOT EXISTS grocery_extras (
 );
 CREATE INDEX IF NOT EXISTS extras_household_week ON grocery_extras(household_id, week_start);
 
+-- AUTOINCREMENT: a call's id is never given to a later call, even after the
+-- call's row is deleted.
 CREATE TABLE IF NOT EXISTS ai_calls (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
   utc_day TEXT NOT NULL,
   input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -167,10 +169,16 @@ export function openDb(path, journalMode = "WAL") {
   // column or an index at startup needs the write lock, and the process being
   // replaced may still hold the database.
   db.exec("PRAGMA busy_timeout = 5000");
-  if (path !== ":memory:") db.exec(`PRAGMA journal_mode = ${journalMode}`);
-  db.exec(SCHEMA);
-  for (const [table, column, definition, fill] of ADDED_COLUMNS) addColumn(db, table, column, definition, fill);
-  db.exec(ADDED_INDEXES);
+  try {
+    if (path !== ":memory:") db.exec(`PRAGMA journal_mode = ${journalMode}`);
+    db.exec(SCHEMA);
+    for (const [table, column, definition, fill] of ADDED_COLUMNS) addColumn(db, table, column, definition, fill);
+    numberAiCallsForGood(db);
+    db.exec(ADDED_INDEXES);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   return db;
 }
 
@@ -230,6 +238,38 @@ export function addColumn(db, table, column, definition, fill) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
     // Fills the new column for the rows already there, once.
     if (fill) db.exec(fill);
+  });
+}
+
+// A table made before ids were never reused has no AUTOINCREMENT. This remakes
+// it with the same rows, ids and columns, once; a table that has it is left
+// alone without taking the write lock. It runs after the columns of
+// ADDED_COLUMNS are there, so the table copied is the same for a database of
+// any age. Nothing references ai_calls, so dropping the old table cannot reach
+// a row of another table; the new table's own reference to households is
+// checked as its rows are copied, and all of it is one transaction, so a
+// failure leaves the old table as it was.
+export function numberAiCallsForGood(db) {
+  const needed = () => !/AUTOINCREMENT/i.test(db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_calls'").get().sql);
+  if (!needed()) return;
+  transaction(db, () => {
+    if (!needed()) return;
+    db.exec(`
+      CREATE TABLE ai_calls_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+        utc_day TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        user_id INTEGER,
+        purpose TEXT NOT NULL DEFAULT 'suggest' CHECK (purpose IN ('suggest', 'price'))
+      );
+      INSERT INTO ai_calls_new (id, household_id, utc_day, input_tokens, output_tokens, user_id, purpose)
+        SELECT id, household_id, utc_day, input_tokens, output_tokens, user_id, purpose FROM ai_calls ORDER BY id;
+      DROP TABLE ai_calls;
+      ALTER TABLE ai_calls_new RENAME TO ai_calls;
+      CREATE INDEX ai_calls_household_day ON ai_calls(household_id, utc_day);
+    `);
   });
 }
 

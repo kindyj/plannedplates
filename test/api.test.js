@@ -27,12 +27,19 @@ const priceCalls = [];
 let suggestAnswer = null;
 // Set by a test to do something while a price estimate is awaited.
 let whilePricing = null;
+// Set by a test to do something while an email is being sent.
+let whileMailing = null;
 
 before(async () => {
   db = openDb(":memory:");
   const app = createApp({
     db,
-    mailer: { send: async (mail) => void sent.push(mail) },
+    mailer: {
+      send: async (mail) => {
+        sent.push(mail);
+        await whileMailing?.(mail);
+      },
+    },
     // From what is on hand: each saved recipe it is given, missing the
     // ingredients not typed as on hand, then one dinner for each line typed,
     // each needing a lime bought. From tastes: two more dinners than asked
@@ -1003,7 +1010,8 @@ test("deleting an account needs the password and takes the household's data with
 });
 
 test("every table that holds a household's data is deleted with the household", () => {
-  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name);
+  // sqlite_sequence is SQLite's own table, made by AUTOINCREMENT.
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'").all().map((t) => t.name);
   for (const table of tables.filter((t) => t !== "households")) {
     const cascades = db.prepare(`PRAGMA foreign_key_list(${table})`).all().some((fk) => fk.on_delete === "CASCADE");
     assert.ok(cascades, `${table} has no ON DELETE CASCADE parent`);
@@ -2255,13 +2263,21 @@ test("a session is only started for the account whose password was checked", asy
   db.prepare("DELETE FROM households WHERE id = ?").run(row.household_id);
   const home = db.prepare("INSERT INTO households DEFAULT VALUES RETURNING id").get().id;
   db.prepare("INSERT INTO users (id, household_id, email, password_hash) VALUES (?, ?, 'newcomer@example.com', 'another hash')").run(row.id, home);
-  assert.equal((await signingIn).status, 401);
+  const refused = await signingIn;
+  assert.equal(refused.status, 401);
+  assert.equal(refused.body.error, "Sign in to continue.", "refused for the replaced row, not because the address was unknown");
   assert.equal(sessions(), 0);
 
   // Signing up answers with a session for the account it made, started before the email was sent.
   const mails = sent.length;
+  let sessionsWhileMailing = null;
+  whileMailing = (mail) => {
+    whileMailing = null;
+    sessionsWhileMailing = db.prepare("SELECT count(*) AS n FROM sessions JOIN users ON users.id = sessions.user_id WHERE users.email = ?").get(mail.to).n;
+  };
   const fresh = await signUp();
   assert.equal(sent.length, mails + 1);
+  assert.equal(sessionsWhileMailing, 1, "the session exists before the confirmation email is awaited");
   assert.equal((await call("GET", "/me", { token: fresh.token })).body.user.email, fresh.email);
 });
 
@@ -2635,4 +2651,105 @@ test("a failure to record a cut-short call's token use does not replace its answ
     suggestAnswer = null;
   }
   assert.ok(logged.some((line) => /usage not recorded/.test(line) && /usage write refused/.test(line)), "the write failure is logged");
+});
+
+test("sign-in answers with the household the person is in once the password is checked", async () => {
+  clock += 16 * 60_000;
+  const person = await signUp();
+  const row = db.prepare("SELECT * FROM users WHERE email = ?").get(person.email);
+
+  const signingIn = call("POST", "/auth/signin", { body: { email: person.email, password: PASSWORD } });
+  await new Promise((done) => setTimeout(done, 30));
+  const moved = db.prepare("INSERT INTO households (week_starts_on, order_minimum) VALUES (0, 50) RETURNING id").get().id;
+  db.prepare("UPDATE users SET household_id = ? WHERE id = ?").run(moved, row.id);
+  db.prepare("DELETE FROM households WHERE id = ?").run(row.household_id);
+
+  const answer = await signingIn;
+  assert.equal(answer.status, 200);
+  assert.deepEqual({ ...answer.body.user }, { id: row.id, email: person.email, email_verified: false, week_starts_on: 0, order_minimum: 50, shared: false });
+});
+
+test("two sign-ups for one address at the same moment answer 201 and 409", async () => {
+  clock += 16 * 60_000;
+  const email = "twice@example.com";
+  const both = await Promise.all([1, 2].map(() => call("POST", "/auth/signup", { body: { email, password: PASSWORD } })));
+  assert.deepEqual(both.map((r) => r.status).sort(), [201, 409]);
+  assert.equal(both.find((r) => r.status === 409).body.error, "That email already has an account. Sign in instead.");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM users WHERE email = ?").get(email).n, 1);
+  // The refused sign-up leaves no household behind.
+  assert.equal(db.prepare("SELECT count(*) AS n FROM households WHERE NOT EXISTS (SELECT 1 FROM users WHERE household_id = households.id)").get().n, 0);
+});
+
+test("a price estimate is not saved once the session that asked has ended", async () => {
+  clock += 16 * 60_000;
+  const person = await signUp();
+  await verify(person);
+  // A second session, so that ending the first is not the same as having no session at all.
+  assert.equal((await call("POST", "/auth/signin", { body: { email: person.email, password: PASSWORD } })).status, 200);
+  await call("POST", "/plan", { token: person.token, body: { date: "2026-12-07", slot: "dinner", title: "Halibut" } });
+  const household = db.prepare("SELECT household_id AS id FROM users WHERE email = ?").get(person.email).id;
+  const facts = () => db.prepare("SELECT count(*) AS n FROM item_facts WHERE household_id = ?").get(household).n;
+  whilePricing = async () => {
+    whilePricing = null;
+    assert.equal((await call("POST", "/auth/signout", { token: person.token })).status, 200);
+  };
+  const estimate = await call("POST", "/weeks/2026-12-07/orders/estimate", { token: person.token });
+  assert.deepEqual([estimate.status, estimate.body.estimated], [200, 0]);
+  assert.equal(facts(), 0);
+
+  // The same call with the session intact saves its answer.
+  const again = await signUp();
+  await verify(again);
+  await call("POST", "/plan", { token: again.token, body: { date: "2026-12-07", slot: "dinner", title: "Halibut" } });
+  assert.equal((await call("POST", "/weeks/2026-12-07/orders/estimate", { token: again.token })).body.estimated, 1);
+});
+
+test("a call's token use is recorded on that call and no other, whether it is a suggestion or a price, even if its maker has left", async () => {
+  clock += 16 * 60_000;
+  const person = await signUp();
+  await verify(person);
+  const user = db.prepare("SELECT id, household_id FROM users WHERE email = ?").get(person.email);
+  const utcDay = new Date(clock).toISOString().slice(0, 10);
+  const spare = () =>
+    db.prepare("INSERT INTO ai_calls (household_id, user_id, utc_day, purpose) VALUES (?, ?, ?, 'suggest') RETURNING id").get(user.household_id, user.id, utcDay).id;
+  const tokens = (id) => ({ ...db.prepare("SELECT input_tokens, output_tokens FROM ai_calls WHERE id = ?").get(id) });
+  const empty = { input_tokens: 0, output_tokens: 0 };
+  const newest = () => db.prepare("SELECT max(id) AS id FROM ai_calls").get().id;
+
+  // Counted rows with nothing recorded, one made before the call and one after.
+  const before = spare();
+  assert.equal((await call("POST", "/weeks/2026-12-07/suggest", { token: person.token, body: { on_hand: "rice" } })).status, 200);
+  const suggested = newest();
+  const after = spare();
+  assert.deepEqual(tokens(suggested), { input_tokens: 10, output_tokens: 20 });
+  assert.deepEqual([tokens(before), tokens(after)], [empty, empty]);
+
+  // A price estimate records its own use: the stand-in answers with 5 and 6.
+  await call("POST", "/plan", { token: person.token, body: { date: "2026-12-07", slot: "dinner", title: "Halibut" } });
+  assert.equal((await call("POST", "/weeks/2026-12-07/orders/estimate", { token: person.token })).status, 200);
+  const priced = newest();
+  assert.notEqual(priced, after);
+  assert.deepEqual(tokens(priced), { input_tokens: 5, output_tokens: 6 });
+  assert.deepEqual([tokens(before), tokens(after), tokens(suggested)], [empty, empty, { input_tokens: 10, output_tokens: 20 }]);
+
+  // A call whose maker deletes their account while it is in flight keeps its use.
+  const leaver = await signUp();
+  await verify(leaver);
+  await call("POST", "/plan", { token: leaver.token, body: { date: "2026-12-07", slot: "dinner", title: "Cod" } });
+  // Someone else stays in the household, so its calls stay with it.
+  db.prepare("INSERT INTO users (household_id, email, password_hash) SELECT household_id, 'stays@example.com', 'x' FROM users WHERE email = ?").run(leaver.email);
+  whilePricing = async () => {
+    whilePricing = null;
+    assert.equal((await call("DELETE", "/account", { token: leaver.token, body: { password: PASSWORD } })).status, 200);
+  };
+  await call("POST", "/weeks/2026-12-07/orders/estimate", { token: leaver.token });
+  const left = newest();
+  assert.deepEqual(
+    { ...db.prepare("SELECT user_id, input_tokens, output_tokens FROM ai_calls WHERE id = ?").get(left) },
+    { user_id: null, input_tokens: 5, output_tokens: 6 },
+  );
+
+  // An id freed by deleting the newest call is not given to the next one.
+  db.prepare("DELETE FROM ai_calls WHERE id = ?").run(left);
+  assert.ok(spare() > left);
 });
