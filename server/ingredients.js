@@ -39,20 +39,19 @@ function singular(word) {
 }
 
 // Best guess at the store section from the ingredient's name. "frozen" wins
-// over the food it describes; canned and dried foods are shelved in the pantry.
-// Otherwise the last word that names a food wins, because the last word is what
-// is bought: "garlic bread" is bread, "corn tortillas" are tortillas.
+// over the food it describes; canned, dried and soup names are shelved in the
+// pantry. Otherwise a meat word decides, because a dish named for a meat is
+// bought as that meat ("chicken and broccoli", "lemon chicken"); with no meat
+// word, the last word that names a food decides, because the last word is what
+// is bought ("garlic bread" is bread, "corn tortillas" are tortillas).
 export function guessSection(name) {
   const words = name.toLowerCase().match(/[a-z]+/g) ?? [];
   if (words.includes("frozen")) return "frozen";
   if (words.some((w) => ["canned", "dried", "powder", "sauce", "soup", "paste", "broth", "stock", "oil"].includes(w))) {
     return "pantry";
   }
-  for (const word of words.reverse()) {
-    const section = SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word));
-    if (section) return section;
-  }
-  return "pantry";
+  const sections = words.map((word) => SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word))).filter(Boolean);
+  return sections.includes("meat") ? "meat" : (sections.at(-1) ?? "pantry");
 }
 
 function parseQuantity(text) {

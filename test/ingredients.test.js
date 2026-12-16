@@ -83,3 +83,51 @@ test("a head is a unit, and romaine is produce", () => {
   assert.equal(parseIngredientLine("1 head of lettuce").name, "lettuce");
   assert.equal(guessSection("romaine"), "produce");
 });
+
+test("a dish with a meat in its name is shelved with the meat", () => {
+  for (const name of [
+    "chicken and broccoli",
+    "steak and potatoes",
+    "bacon and eggs",
+    "chicken with mushrooms",
+    "chicken parmesan",
+    "chicken broccoli alfredo",
+    "beef broccoli stir fry",
+    "sausage and peppers",
+    "corned beef and cabbage",
+    "pork chops with apples",
+    "chicken lettuce wraps",
+    "turkey avocado sandwich",
+    "bacon lettuce tomato",
+    "ham and cheese omelet",
+    "chicken cheese enchiladas",
+    "salmon with lemon",
+    "roast chicken with potatoes",
+    "chicken corn chowder",
+  ]) {
+    assert.equal(guessSection(name), "meat", name);
+  }
+});
+
+test("a meat named after what it is cooked with is still the meat", () => {
+  for (const name of [
+    "orange chicken",
+    "lemon pepper chicken",
+    "honey garlic chicken",
+    "garlic butter shrimp",
+    "pepper steak",
+    "apple pork chops",
+    "mushroom chicken",
+    "butter chicken",
+    "philly cheese steak",
+  ]) {
+    assert.equal(guessSection(name), "meat", name);
+  }
+});
+
+test("with no meat in the name, the last food word shelves it", () => {
+  assert.equal(guessSection("banana bread"), "bakery");
+  assert.equal(guessSection("potato rolls"), "bakery");
+  assert.equal(guessSection("pepper jack cheese"), "dairy");
+  assert.equal(guessSection("romaine hearts"), "produce");
+});
