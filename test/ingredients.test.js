@@ -131,3 +131,22 @@ test("with no meat in the name, the last food word shelves it", () => {
   assert.equal(guessSection("pepper jack cheese"), "dairy");
   assert.equal(guessSection("romaine hearts"), "produce");
 });
+
+test("frozen and pantry names stay out of meat even with a meat word in them", () => {
+  for (const name of [
+    "chicken broth",
+    "1 cup chicken broth",
+    "beef stock",
+    "chicken stock cubes",
+    "fish sauce",
+    "canned tuna",
+    "canned salmon",
+    "chicken noodle soup",
+    "cream of chicken soup",
+  ]) {
+    assert.equal(guessSection(name), "pantry", name);
+  }
+  for (const name of ["frozen chicken nuggets", "frozen fish sticks", "frozen shrimp"]) {
+    assert.equal(guessSection(name), "frozen", name);
+  }
+});
