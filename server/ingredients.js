@@ -16,12 +16,13 @@ const UNIT_ALIASES = {
   slice: ["slice", "slices"],
   bunch: ["bunch", "bunches"],
   package: ["package", "packages", "pkg"],
+  head: ["head", "heads"],
 };
 const UNITS = new Map(Object.entries(UNIT_ALIASES).flatMap(([unit, names]) => names.map((n) => [n, unit])));
 
 const SECTION_WORDS = {
   produce:
-    "onion garlic tomato potato carrot celery pepper lettuce spinach kale broccoli cauliflower zucchini cucumber mushroom avocado lemon lime apple banana berry berries orange cilantro parsley basil ginger scallion cabbage corn squash herb",
+    "onion garlic tomato potato carrot celery pepper lettuce spinach kale broccoli cauliflower zucchini cucumber mushroom avocado lemon lime apple banana berry berries orange cilantro parsley basil ginger scallion cabbage corn squash herb romaine",
   meat: "chicken beef pork turkey bacon sausage ham steak lamb salmon shrimp fish tuna",
   dairy: "milk butter cheese cream yogurt egg eggs parmesan mozzarella cheddar",
   bakery: "bread bun buns tortilla tortillas bagel pita roll rolls baguette",
@@ -38,18 +39,19 @@ function singular(word) {
 }
 
 // Best guess at the store section from the ingredient's name. "frozen" wins
-// over the food it describes; canned and dried foods are shelved in the pantry.
+// over the food it describes; canned, dried and soup names are shelved in the
+// pantry. Otherwise a meat word decides, because a dish named for a meat is
+// bought as that meat ("chicken and broccoli", "lemon chicken"); with no meat
+// word, the last word that names a food decides, because the last word is what
+// is bought ("garlic bread" is bread, "corn tortillas" are tortillas).
 export function guessSection(name) {
   const words = name.toLowerCase().match(/[a-z]+/g) ?? [];
   if (words.includes("frozen")) return "frozen";
-  if (words.some((w) => ["canned", "dried", "powder", "sauce", "paste", "broth", "stock", "oil"].includes(w))) {
+  if (words.some((w) => ["canned", "dried", "powder", "sauce", "soup", "paste", "broth", "stock", "oil"].includes(w))) {
     return "pantry";
   }
-  for (const word of words) {
-    const section = SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word));
-    if (section) return section;
-  }
-  return "pantry";
+  const sections = words.map((word) => SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word))).filter(Boolean);
+  return sections.includes("meat") ? "meat" : (sections.at(-1) ?? "pantry");
 }
 
 function parseQuantity(text) {
