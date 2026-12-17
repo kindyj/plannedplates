@@ -22,7 +22,7 @@ const UNITS = new Map(Object.entries(UNIT_ALIASES).flatMap(([unit, names]) => na
 
 const SECTION_WORDS = {
   produce:
-    "onion garlic tomato potato carrot celery pepper lettuce spinach kale broccoli cauliflower zucchini cucumber mushroom avocado lemon lime apple banana berry berries orange cilantro parsley basil ginger scallion cabbage corn squash herb romaine",
+    "onion garlic tomato potato carrot celery pepper lettuce spinach kale broccoli cauliflower zucchini cucumber mushroom avocado lemon lime apple banana berry berries orange cilantro parsley basil ginger scallion cabbage corn squash herb romaine bok radicchio endive escarole fennel",
   meat: "chicken beef pork turkey bacon sausage ham steak lamb salmon shrimp fish tuna",
   dairy: "milk butter cheese cream yogurt egg eggs parmesan mozzarella cheddar",
   bakery: "bread bun buns tortilla tortillas bagel pita roll rolls baguette",
@@ -31,6 +31,10 @@ const SECTION_WORDS = {
 const SECTION_BY_WORD = new Map(
   Object.entries(SECTION_WORDS).flatMap(([section, words]) => words.split(" ").map((w) => [w, section])),
 );
+
+// Fennel is a vegetable, but its seeds and ground form are spices. A name with
+// one of these words in it is read as it was before fennel was a produce word.
+const SPICE_FORM_WORDS = new Set(["seed", "seeds", "ground", "pollen"]);
 
 function singular(word) {
   if (word.endsWith("ies")) return word;
@@ -50,7 +54,8 @@ export function guessSection(name) {
   if (words.some((w) => ["canned", "dried", "powder", "sauce", "soup", "paste", "broth", "stock", "oil"].includes(w))) {
     return "pantry";
   }
-  const sections = words.map((word) => SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word))).filter(Boolean);
+  const spiced = words.includes("fennel") && words.some((w) => SPICE_FORM_WORDS.has(w));
+  const sections = words.filter((w) => !(spiced && w === "fennel")).map((word) => SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word))).filter(Boolean);
   return sections.includes("meat") ? "meat" : (sections.at(-1) ?? "pantry");
 }
 
