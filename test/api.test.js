@@ -1874,6 +1874,43 @@ test("moving a placed order back takes off the marks of its lines ticked off as 
   assert.deepEqual(ordersShown(after), unordered);
 });
 
+test("marks whose line has gone are listed once for each name they hold, after the listed lines and sorted by name, with the household's price and kind", async () => {
+  const { token } = await signUp();
+  await call("PUT", "/items/fact", { token, body: { name: "steak", price: 40, kind: "household" } });
+  await call("PUT", "/items/fact", { token, body: { name: "tuna", price: 12, kind: "food" } });
+  const recipe = async (title, ingredients_text) => (await call("POST", "/recipes", { token, body: { title, ingredients_text } })).body.recipe;
+  const plan = async (date, { id, title }) => (await call("POST", "/plan", { token, body: { date, slot: "dinner", recipe_id: id, title } })).body.entry;
+  const steak = await recipe("Steak", "1 lb steak\n8 oz egg noodles\n1 egg");
+  const monday = await plan("2026-12-07", steak);
+  const wednesday = await plan("2026-12-09", steak);
+  await plan("2026-12-11", await recipe("Tuna", "1 lb tuna"));
+  const week = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const place = async (items, placed) =>
+    call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: items.flatMap((i) => i.keys), placed } });
+  await place((await week()).orders.flatMap((o) => o.items), true);
+  await call("DELETE", `/plan/${monday.id}`, { token });
+  await call("DELETE", `/plan/${wednesday.id}`, { token });
+
+  // Tuna is still listed and comes first. Monday's and Wednesday's steak is one row holding both marks,
+  // with the remembered price and kind; a name with nothing remembered has no price and is food.
+  const before = await week();
+  assert.deepEqual(
+    before.ordered.map((i) => [i.label, i.day, i.price, i.kind, [...i.keys].sort()]),
+    [
+      ["1 lb tuna", "2026-12-11", 12, "food", ["tuna|lb@2026-12-11"]],
+      ["egg", null, null, "food", ["egg|@2026-12-07", "egg|@2026-12-09"]],
+      ["egg noodle", null, null, "food", ["egg noodle|oz@2026-12-07", "egg noodle|oz@2026-12-09"]],
+      ["steak", null, 40, "household", ["steak|lb@2026-12-07", "steak|lb@2026-12-09"]],
+    ],
+  );
+  // Nothing is left to order, and a gone name with no price is not counted as unknown.
+  assert.deepEqual([before.orders, before.unknown], [[], 0]);
+
+  // "Move these back" takes every mark off.
+  await place(before.ordered, false);
+  assert.deepEqual((await week()).ordered, []);
+});
+
 test("the orders response marks the lines an order already placed holds, and their days stay out of the label", async () => {
   const { token } = await signUp();
   const orders = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
