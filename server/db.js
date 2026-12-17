@@ -241,19 +241,30 @@ export function addColumn(db, table, column, definition, fill) {
   });
 }
 
+// The columns the rebuild copies, in the order the new table lists them. A
+// table made by any version of this file has these and no others.
+const AI_CALLS_COLUMNS = ["id", "household_id", "utc_day", "input_tokens", "output_tokens", "user_id", "purpose"];
+
 // A table made before ids were never reused has no AUTOINCREMENT. This remakes
 // it with the same rows, ids and columns, once; a table that has it is left
 // alone without taking the write lock. It runs after the columns of
 // ADDED_COLUMNS are there, so the table copied is the same for a database of
-// any age. Nothing references ai_calls, so dropping the old table cannot reach
-// a row of another table; the new table's own reference to households is
-// checked as its rows are copied, and all of it is one transaction, so a
+// any age. The copy names its columns, because a file's columns can be in
+// another order than the new table's; a column outside the list would be left
+// out of the copy, so it stops the rebuild instead. Nothing references
+// ai_calls, so dropping the old table cannot reach a row of another table; the
+// new table's own reference to households is checked as its rows are copied,
+// and all of it, the table's indexes included, is one transaction, so a
 // failure leaves the old table as it was.
 export function numberAiCallsForGood(db) {
   const needed = () => !/AUTOINCREMENT/i.test(db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_calls'").get().sql);
   if (!needed()) return;
   transaction(db, () => {
     if (!needed()) return;
+    const found = db.prepare("PRAGMA table_info(ai_calls)").all().map((c) => c.name);
+    const other = found.filter((name) => !AI_CALLS_COLUMNS.includes(name));
+    if (other.length) throw new Error(`ai_calls has a column the rebuild does not copy: ${other.join(", ")}`);
+    const list = AI_CALLS_COLUMNS.join(", ");
     db.exec(`
       CREATE TABLE ai_calls_new (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -264,11 +275,11 @@ export function numberAiCallsForGood(db) {
         user_id INTEGER,
         purpose TEXT NOT NULL DEFAULT 'suggest' CHECK (purpose IN ('suggest', 'price'))
       );
-      INSERT INTO ai_calls_new (id, household_id, utc_day, input_tokens, output_tokens, user_id, purpose)
-        SELECT id, household_id, utc_day, input_tokens, output_tokens, user_id, purpose FROM ai_calls ORDER BY id;
+      INSERT INTO ai_calls_new (${list}) SELECT ${list} FROM ai_calls ORDER BY id;
       DROP TABLE ai_calls;
       ALTER TABLE ai_calls_new RENAME TO ai_calls;
       CREATE INDEX ai_calls_household_day ON ai_calls(household_id, utc_day);
+      CREATE INDEX ai_calls_user_day ON ai_calls(user_id, utc_day);
     `);
   });
 }
