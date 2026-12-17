@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
-import { openDb } from "../server/db.js";
+import { numberAiCallsForGood, openDb } from "../server/db.js";
 import { openDb as openDbBefore } from "./db-before-autoincrement.js";
 
 // test/db-before-autoincrement.js is server/db.js as it was before ai_calls
@@ -29,6 +29,15 @@ const everything = (db) =>
 // some not, with a gap in the ids where a row was deleted.
 function oldDatabase(path) {
   const db = openDbBefore(path, "DELETE");
+  // A file that has been in use since the first version has purpose before
+  // user_id: the first schema, then purpose added, then user_id added. A fresh
+  // file made by openDbBefore has them the other way round, so put them back.
+  db.exec("DROP INDEX ai_calls_user_day");
+  db.exec("ALTER TABLE ai_calls DROP COLUMN user_id");
+  db.exec("ALTER TABLE ai_calls DROP COLUMN purpose");
+  db.exec("ALTER TABLE ai_calls ADD COLUMN purpose TEXT NOT NULL DEFAULT 'suggest' CHECK (purpose IN ('suggest', 'price'))");
+  db.exec("ALTER TABLE ai_calls ADD COLUMN user_id INTEGER");
+  db.exec("CREATE INDEX ai_calls_user_day ON ai_calls(user_id, utc_day)");
   for (const h of [1, 2, 3]) db.prepare("INSERT INTO households (id, order_minimum, week_starts_on) VALUES (?, ?, ?)").run(h, 20 + h, h);
   for (const [id, household] of [[1, 1], [2, 1], [3, 2], [4, 3]]) {
     db.prepare("INSERT INTO users (id, household_id, email, password_hash, email_verified_at, joined_at) VALUES (?, ?, ?, 'hash', '2026-12-01 10:00:00', ?)").run(id, household, `u${id}@example.com`, id * 1000);
@@ -47,6 +56,7 @@ function oldDatabase(path) {
   return db;
 }
 
+const columnNames = (db) => columns(db).map((c) => c.name);
 const callsTableSql = (db) => db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_calls'").get().sql;
 const indexes = (db) => db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'ai_calls' AND sql IS NOT NULL ORDER BY name").all().map((i) => ({ ...i }));
 const columns = (db) => db.prepare("PRAGMA table_info(ai_calls)").all().map((c) => ({ ...c }));
@@ -173,4 +183,56 @@ test("a failure part way through the rebuild leaves the old table and its rows a
   assert.equal(check.prepare("SELECT count(*) AS n FROM ai_calls").get().n, before.ai_calls.length);
   assert.equal(check.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'ai_calls_new'").get().n, 0);
   check.close();
+});
+
+test("the old table in these tests has its columns in the order of a file in use since the first version", () => {
+  const old = oldDatabase(newPath());
+  assert.deepEqual(columnNames(old), ["id", "household_id", "utc_day", "input_tokens", "output_tokens", "purpose", "user_id"]);
+  old.close();
+});
+
+test("a table with a column the rebuild does not copy stops the start and leaves the file byte for byte as it was", () => {
+  const path = newPath();
+  const old = oldDatabase(path);
+  old.exec("ALTER TABLE ai_calls ADD COLUMN note TEXT");
+  old.close();
+  const bytes = readFileSync(path);
+
+  assert.throws(() => openDb(path, "DELETE"), /note/);
+  assert.ok(readFileSync(path).equals(bytes), "after a start that stopped");
+
+  const direct = new DatabaseSync(path);
+  assert.throws(() => numberAiCallsForGood(direct), /note/);
+  direct.close();
+  assert.ok(readFileSync(path).equals(bytes), "after the rebuild alone");
+});
+
+test("the rebuild makes ai_calls_user_day in its own transaction, so it is there when the rebuild commits", () => {
+  const path = newPath();
+  oldDatabase(path).close();
+  const direct = new DatabaseSync(path);
+  direct.exec("PRAGMA foreign_keys = ON");
+  numberAiCallsForGood(direct);
+  direct.close();
+  // Read by another connection: only what the rebuild committed.
+  const check = new DatabaseSync(path);
+  assert.match(callsTableSql(check), /AUTOINCREMENT/i);
+  assert.deepEqual(indexes(check).map((i) => i.name), ["ai_calls_household_day", "ai_calls_user_day"]);
+  check.close();
+});
+
+test("a failure to make ai_calls_user_day undoes the whole rebuild", () => {
+  const path = newPath();
+  const old = oldDatabase(path);
+  // Something else already has the index's name, so making the index fails.
+  old.exec("DROP INDEX ai_calls_user_day");
+  old.exec("CREATE TABLE ai_calls_user_day (x)");
+  old.close();
+  const bytes = readFileSync(path);
+
+  const direct = new DatabaseSync(path);
+  assert.throws(() => numberAiCallsForGood(direct));
+  assert.doesNotMatch(callsTableSql(direct), /AUTOINCREMENT/i);
+  direct.close();
+  assert.ok(readFileSync(path).equals(bytes));
 });
