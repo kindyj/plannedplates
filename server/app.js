@@ -1338,8 +1338,9 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // Food that does not keep (FRESH) is a line for each day it is needed, so it
   // can be ordered close to that day; everything else is bought once for the
   // week, on the first day it is needed. `placed` holds the keys already put
-  // in an order.
-  function orderLines(household, start, placed = new Set()) {
+  // in an order. With `ticked`, the lines ticked off as got are kept too, each
+  // with `checked`.
+  function orderLines(household, start, placed = new Set(), { ticked = false } = {}) {
     const rows = weekRows(household, start);
     const list = weekList(household, start, rows);
     const checked = new Set(list.items.filter((item) => item.checked).map((item) => item.key));
@@ -1393,7 +1394,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     return [
       ...perDay.map((item) => ({ ...line(`${item.key}@${item.day}`, item.key, item, item.day), fresh: true })),
       ...once.map((item) => (waiting(item) ? { ...item, day: firstDay.get(item.fact) } : item)),
-    ].filter((item) => !item.checked);
+    ].filter((item) => ticked || !item.checked);
   }
 
   // The keys of the week's list already put in an order. A staple's mark is
@@ -1417,27 +1418,69 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // line's key is its name as `groceryKey` writes it, `|` and its unit, then
   // `@` and the day for fresh food; an added item's key is `extra:` and its
   // id, and a staple's `staple:` and its id.
-  function boughtBy(household, start, placed) {
-    const named = new Map([
-      ...db
-        .prepare(`SELECT id, name FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`)
-        .all(household, start, start)
-        .map((extra) => [`extra:${extra.id}`, factKey(extra.name)]),
-      ...db
-        .prepare("SELECT id, name FROM staples WHERE household_id = ?")
-        .all(household)
-        .map((staple) => [`staple:${staple.id}`, factKey(staple.name)]),
-    ]);
+  function boughtBy(household, start, placed, named = itemNames(household, start)) {
     const bought = new Map();
     for (const key of placed) {
       const cut = key.indexOf("|");
-      const name = named.get(key) ?? (cut >= 0 ? key.slice(0, cut).slice(0, 120) : null);
+      const name = named.has(key) ? factKey(named.get(key)) : cut >= 0 ? key.slice(0, cut).slice(0, 120) : null;
       if (name == null) continue;
       if (!bought.has(name)) bought.set(name, new Set());
       const day = /@(\d{4}-\d{2}-\d{2})$/.exec(key);
       if (day) bought.get(name).add(day[1]);
     }
     return bought;
+  }
+
+  // The names of the week's added items and of the household's staples, by
+  // the key each is marked as ordered by.
+  function itemNames(household, start) {
+    return new Map([
+      ...db
+        .prepare(`SELECT id, name FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`)
+        .all(household, start, start)
+        .map((extra) => [`extra:${extra.id}`, extra.name]),
+      ...db
+        .prepare("SELECT id, name FROM staples WHERE household_id = ?")
+        .all(household)
+        .map((staple) => [`staple:${staple.id}`, staple.name]),
+    ]);
+  }
+
+  // The week's marks as ordered that no line of the list stands for (its meal
+  // deleted, moved or marked as had, an added item hidden, a staple skipped),
+  // so that they can be taken off. A mark that holds no name is left out. One
+  // row for each name the marks hold, with no amount, and with the price and
+  // kind the household has for that name.
+  function unlistedMarks(household, placed, listed, named) {
+    const facts = new Map(
+      db.prepare("SELECT name, price, price_by, kind FROM item_facts WHERE household_id = ?").all(household).map((f) => [f.name, f]),
+    );
+    const rows = new Map();
+    for (const key of placed) {
+      if (listed.has(key)) continue;
+      const cut = key.indexOf("|");
+      const name = named.has(key) ? named.get(key) : cut >= 0 ? key.slice(0, cut).slice(0, 120) : null;
+      if (name == null) continue;
+      const fact = factKey(name);
+      const known = rows.get(fact);
+      if (known) {
+        known.keys.push(key);
+        continue;
+      }
+      const remembered = facts.get(fact);
+      rows.set(fact, {
+        key,
+        keys: [key],
+        name,
+        quantity: null,
+        unit: "",
+        day: null,
+        price: remembered?.price ?? null,
+        price_set: remembered?.price_by === "person",
+        kind: remembered?.kind ?? "food",
+      });
+    }
+    return [...rows.values()].sort((a, b) => a.name.localeCompare(b.name));
   }
 
   // A line as the client is sent it.
@@ -1456,12 +1499,15 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   api.get("/weeks/:start/orders", (req, res) => {
     const start = weekStart(req);
     const placed = placedKeys(req.household, start);
-    const lines = orderLines(req.household, start, placed);
+    const named = itemNames(req.household, start);
+    // The lines ticked off as got are only for the ordered list: they are not ordered again.
+    const all = orderLines(req.household, start, placed, { ticked: true });
+    const lines = all.filter((item) => !item.checked);
     const { order_minimum: minimum } = db.prepare("SELECT order_minimum FROM households WHERE id = ?").get(req.household);
     const orders = buildOrders({
       days: weekDates(start),
       items: lines.filter((item) => !placed.has(item.key)),
-      bought: boughtBy(req.household, start, placed),
+      bought: boughtBy(req.household, start, placed, named),
       minimum,
       target: minimum + LIMITS.orderMargin,
     });
@@ -1469,7 +1515,12 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       start,
       minimum,
       orders: orders.map((order) => ({ ...order, items: order.items.map(labelled) })),
-      ordered: mergeLines(lines.filter((item) => placed.has(item.key))).map(labelled),
+      // Every mark that holds a name, whether its line is listed, ticked off or gone,
+      // so that "Move these back" takes them all off.
+      ordered: [
+        ...mergeLines(all.filter((item) => placed.has(item.key))),
+        ...unlistedMarks(req.household, placed, new Set(all.map((item) => item.key)), named),
+      ].map(labelled),
       // How many different things have no price or kind yet.
       unknown: new Set(lines.filter((item) => !item.known).map((item) => item.fact)).size,
     });
