@@ -5,7 +5,7 @@ import { z } from "zod";
 import { bearerToken, hashPassword, hashToken, newToken, SESSION_DAYS, verifyPassword } from "./auth.js";
 import { addDays, daysBetween, isDate, weekDates, weekdayName, weekStartOf } from "./dates.js";
 import { transaction } from "./db.js";
-import { buildGroceryList, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, SECTIONS } from "./ingredients.js";
+import { buildGroceryList, displayLabel, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, SECTIONS } from "./ingredients.js";
 import { buildOrders, factKey, mergeLines } from "./batches.js";
 import { AiError, SLOTS } from "./suggest.js";
 import { createThrottle } from "./throttle.js";
@@ -1488,7 +1488,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     key: item.key,
     keys: item.keys,
     name: item.name,
-    label: ingredientLabel(item),
+    label: displayLabel(item),
     day: item.day,
     price: item.price,
     price_set: item.price_set,

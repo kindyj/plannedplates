@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildGroceryList, guessSection, parseIngredientLine, parseIngredients } from "../server/ingredients.js";
+import { buildGroceryList, displayLabel, groceryKey, guessSection, ingredientLabel, parseIngredientLine, parseIngredients } from "../server/ingredients.js";
+import { pluralUnit } from "../client/src/lib/plural.mjs";
 
 test("reads a quantity, a unit and a name from a typed line", () => {
   assert.deepEqual(parseIngredientLine("2 cups flour"), { quantity: 2, unit: "cup", name: "flour", section: "pantry" });
@@ -178,4 +179,37 @@ test("fennel seeds and ground fennel stay in the pantry", () => {
   }
   assert.equal(guessSection("carrot and fennel seed"), "produce");
   assert.equal(guessSection("fennel seed sausage"), "meat");
+});
+
+test("a spelled-out unit is plural above 1 and singular up to 1", () => {
+  assert.equal(pluralUnit("cup", 2), "cups");
+  assert.equal(pluralUnit("cup", 1.5), "cups");
+  assert.equal(pluralUnit("cup", 1), "cup");
+  assert.equal(pluralUnit("cup", 0.5), "cup");
+  assert.equal(pluralUnit("cup", 1.001), "cup");
+});
+
+test("each spelled-out unit has its own plural", () => {
+  const plurals = { cup: "cups", can: "cans", clove: "cloves", pinch: "pinches", slice: "slices", bunch: "bunches", package: "packages", head: "heads" };
+  for (const [unit, plural] of Object.entries(plurals)) assert.equal(pluralUnit(unit, 2), plural);
+});
+
+test("an abbreviated or unknown unit and a line with no unit stay as they are", () => {
+  for (const unit of ["tsp", "tbsp", "oz", "lb", "g", "kg", "ml", "l", "", "stick"]) assert.equal(pluralUnit(unit, 3), unit);
+  assert.equal(pluralUnit("cup", null), "cup");
+});
+
+test("a line is shown with a plural unit but stored and keyed as it was", () => {
+  const line = parseIngredientLine("1 1/2 cups shredded cheese");
+  assert.equal(displayLabel(line), "1.5 cups shredded cheese");
+  assert.equal(ingredientLabel(line), "1.5 cup shredded cheese");
+  assert.equal(displayLabel(parseIngredientLine("1 cup rice")), "1 cup rice");
+  assert.equal(displayLabel(parseIngredientLine("3 onions")), "3 onions");
+  assert.equal(groceryKey("shredded cheese", "cup"), "shredded cheese|cup");
+  const list = buildGroceryList([
+    { name: "onion", unit: "", quantity: 1, section: "produce", recipe_title: "A" },
+    { name: "onion", unit: "", quantity: 1, section: "produce", recipe_title: "B" },
+  ]);
+  assert.equal(list[0].name, "onion");
+  assert.equal(list[0].unit, "");
 });
