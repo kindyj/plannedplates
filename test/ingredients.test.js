@@ -150,3 +150,32 @@ test("frozen and pantry names stay out of meat even with a meat word in them", (
     assert.equal(guessSection(name), "frozen", name);
   }
 });
+
+test("bok choy, radicchio, endive, escarole and fennel are produce", () => {
+  for (const name of ["bok choy", "radicchio", "endive", "escarole", "fennel"]) {
+    assert.equal(guessSection(name), "produce", name);
+  }
+});
+
+test("the new produce words are read in the forms a person types", () => {
+  for (const name of [
+    "1 head bok choy",
+    "baby bok choy",
+    "1 head radicchio",
+    "belgian endive",
+    "curly endive",
+    "1 bunch escarole",
+    "fennel bulb",
+    "2 fennel bulbs",
+  ]) {
+    assert.equal(guessSection(name), "produce", name);
+  }
+});
+
+test("fennel seeds and ground fennel stay in the pantry", () => {
+  for (const name of ["fennel seed", "fennel seeds", "ground fennel", "fennel pollen"]) {
+    assert.equal(guessSection(name), "pantry", name);
+  }
+  assert.equal(guessSection("carrot and fennel seed"), "produce");
+  assert.equal(guessSection("fennel seed sausage"), "meat");
+});
