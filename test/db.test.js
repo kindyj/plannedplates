@@ -16,7 +16,23 @@ let files = 0;
 before(() => {
   dir = mkdtempSync(join(tmpdir(), "plates-db-"));
 });
-after(() => rmSync(dir, { recursive: true, force: true }));
+// Every connection a test opens is registered here and closed when the file is done, so a test
+// that fails part way does not leave a file open for the removal of the folder (which Windows refuses).
+const opened = [];
+const track = (db) => {
+  opened.push(db);
+  return db;
+};
+after(() => {
+  for (const db of opened) {
+    try {
+      db.close();
+    } catch {
+      // Already closed by its test.
+    }
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
 
 const newPath = () => join(dir, `db${++files}.sqlite`);
 const tables = (db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name").all().map((t) => t.name);
@@ -28,7 +44,7 @@ const everything = (db) =>
 // tables around ai_calls, and ai_calls rows of both purposes, some used and
 // some not, with a gap in the ids where a row was deleted.
 function oldDatabase(path) {
-  const db = openDbBefore(path, "DELETE");
+  const db = track(openDbBefore(path, "DELETE"));
   // A file that has been in use since the first version has purpose before
   // user_id: the first schema, then purpose added, then user_id added. A fresh
   // file made by openDbBefore has them the other way round, so put them back.
@@ -73,7 +89,7 @@ test("a database made before call ids were kept is rebuilt with every row, id an
   const oldIndexes = indexes(old);
   old.close();
 
-  const db = openDb(path, "DELETE");
+  const db = track(openDb(path, "DELETE"));
   assert.match(callsTableSql(db), /AUTOINCREMENT/i);
   assert.deepEqual(everything(db), before, "every row of every table is as it was, ids included");
   assert.deepEqual(indexes(db), oldIndexes, "the table's indexes are as they were");
@@ -92,11 +108,11 @@ test("a database made before call ids were kept is rebuilt with every row, id an
   db.close();
 
   // A second start changes nothing.
-  const afterFirst = openDb(path, "DELETE");
+  const afterFirst = track(openDb(path, "DELETE"));
   const settled = everything(afterFirst);
   const sql = callsTableSql(afterFirst);
   afterFirst.close();
-  const again = openDb(path, "DELETE");
+  const again = track(openDb(path, "DELETE"));
   assert.deepEqual(everything(again), settled);
   assert.equal(callsTableSql(again), sql);
   clean(again);
@@ -105,12 +121,12 @@ test("a database made before call ids were kept is rebuilt with every row, id an
 
 test("a start that finds the table already rebuilt takes no write lock", () => {
   const path = newPath();
-  openDb(path, "DELETE").close();
-  const holder = new DatabaseSync(path);
+  track(openDb(path, "DELETE")).close();
+  const holder = track(new DatabaseSync(path));
   holder.exec("BEGIN IMMEDIATE");
   try {
     const started = Date.now();
-    const db = openDb(path, "DELETE");
+    const db = track(openDb(path, "DELETE"));
     assert.ok(Date.now() - started < 2000, "did not wait for the writer");
     db.close();
   } finally {
@@ -131,7 +147,7 @@ test("a database from before the columns added to ai_calls gets them, filled, an
   const calls = old.prepare("SELECT id, household_id, utc_day, input_tokens, output_tokens FROM ai_calls ORDER BY id").all().map((r) => ({ ...r }));
   old.close();
 
-  const db = openDb(path, "DELETE");
+  const db = track(openDb(path, "DELETE"));
   const now = everything(db);
   const filled = now.ai_calls;
   delete now.ai_calls;
@@ -150,10 +166,10 @@ test("a database from before the columns added to ai_calls gets them, filled, an
 });
 
 test("a new database has the same table as a rebuilt one, and never reuses an id", () => {
-  const fresh = openDb(join(dir, "fresh.sqlite"), "DELETE");
+  const fresh = track(openDb(join(dir, "fresh.sqlite"), "DELETE"));
   const path = newPath();
   oldDatabase(path).close();
-  const rebuilt = openDb(path, "DELETE");
+  const rebuilt = track(openDb(path, "DELETE"));
   assert.match(callsTableSql(fresh), /AUTOINCREMENT/i);
   assert.deepEqual(columns(fresh), columns(rebuilt));
   assert.deepEqual(indexes(fresh), indexes(rebuilt));
@@ -173,12 +189,12 @@ test("a failure part way through the rebuild leaves the old table and its rows a
   const before = everything(old);
   old.close();
   // A row that cannot be copied: a purpose the new table does not allow.
-  const raw = new DatabaseSync(path);
+  const raw = track(new DatabaseSync(path));
   raw.exec("PRAGMA ignore_check_constraints = ON");
   raw.exec("UPDATE ai_calls SET purpose = 'other' WHERE id = 3");
   raw.close();
-  assert.throws(() => openDb(path, "DELETE"));
-  const check = new DatabaseSync(path);
+  assert.throws(() => track(openDb(path, "DELETE")));
+  const check = track(new DatabaseSync(path));
   assert.doesNotMatch(callsTableSql(check), /AUTOINCREMENT/i);
   assert.equal(check.prepare("SELECT count(*) AS n FROM ai_calls").get().n, before.ai_calls.length);
   assert.equal(check.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'ai_calls_new'").get().n, 0);
@@ -198,10 +214,10 @@ test("a table with a column the rebuild does not copy stops the start and leaves
   old.close();
   const bytes = readFileSync(path);
 
-  assert.throws(() => openDb(path, "DELETE"), /note/);
+  assert.throws(() => track(openDb(path, "DELETE")), /note/);
   assert.ok(readFileSync(path).equals(bytes), "after a start that stopped");
 
-  const direct = new DatabaseSync(path);
+  const direct = track(new DatabaseSync(path));
   assert.throws(() => numberAiCallsForGood(direct), /note/);
   direct.close();
   assert.ok(readFileSync(path).equals(bytes), "after the rebuild alone");
@@ -210,12 +226,12 @@ test("a table with a column the rebuild does not copy stops the start and leaves
 test("the rebuild makes ai_calls_user_day in its own transaction, so it is there when the rebuild commits", () => {
   const path = newPath();
   oldDatabase(path).close();
-  const direct = new DatabaseSync(path);
+  const direct = track(new DatabaseSync(path));
   direct.exec("PRAGMA foreign_keys = ON");
   numberAiCallsForGood(direct);
   direct.close();
   // Read by another connection: only what the rebuild committed.
-  const check = new DatabaseSync(path);
+  const check = track(new DatabaseSync(path));
   assert.match(callsTableSql(check), /AUTOINCREMENT/i);
   assert.deepEqual(indexes(check).map((i) => i.name), ["ai_calls_household_day", "ai_calls_user_day"]);
   check.close();
@@ -230,9 +246,28 @@ test("a failure to make ai_calls_user_day undoes the whole rebuild", () => {
   old.close();
   const bytes = readFileSync(path);
 
-  const direct = new DatabaseSync(path);
+  const direct = track(new DatabaseSync(path));
   assert.throws(() => numberAiCallsForGood(direct));
   assert.doesNotMatch(callsTableSql(direct), /AUTOINCREMENT/i);
   direct.close();
   assert.ok(readFileSync(path).equals(bytes));
+});
+
+test("a table with a generated column stops the start and leaves the file byte for byte as it was", () => {
+  const path = newPath();
+  const old = oldDatabase(path);
+  old.exec("ALTER TABLE ai_calls ADD COLUMN total INTEGER GENERATED ALWAYS AS (input_tokens + output_tokens) VIRTUAL");
+  // The column is there, and the plain column list does not show it.
+  assert.ok(!columnNames(old).includes("total"));
+  assert.ok(old.prepare("PRAGMA table_xinfo(ai_calls)").all().some((c) => c.name === "total"));
+  old.close();
+  const bytes = readFileSync(path);
+
+  assert.throws(() => track(openDb(path, "DELETE")), /total/);
+  assert.ok(readFileSync(path).equals(bytes), "after a start that stopped");
+
+  const direct = track(new DatabaseSync(path));
+  assert.throws(() => numberAiCallsForGood(direct), /total/);
+  direct.close();
+  assert.ok(readFileSync(path).equals(bytes), "after the rebuild alone");
 });
