@@ -251,7 +251,8 @@ const AI_CALLS_COLUMNS = ["id", "household_id", "utc_day", "input_tokens", "outp
 // ADDED_COLUMNS are there, so the table copied is the same for a database of
 // any age. The copy names its columns, because a file's columns can be in
 // another order than the new table's; a column outside the list would be left
-// out of the copy, so it stops the rebuild instead. Nothing references
+// out of the copy, so it stops the rebuild instead. table_xinfo is read, not
+// table_info, because table_info leaves out generated columns. Nothing references
 // ai_calls, so dropping the old table cannot reach a row of another table; the
 // new table's own reference to households is checked as its rows are copied,
 // and all of it, the table's indexes included, is one transaction, so a
@@ -261,7 +262,7 @@ export function numberAiCallsForGood(db) {
   if (!needed()) return;
   transaction(db, () => {
     if (!needed()) return;
-    const found = db.prepare("PRAGMA table_info(ai_calls)").all().map((c) => c.name);
+    const found = db.prepare("PRAGMA table_xinfo(ai_calls)").all().map((c) => c.name);
     const other = found.filter((name) => !AI_CALLS_COLUMNS.includes(name));
     if (other.length) throw new Error(`ai_calls has a column the rebuild does not copy: ${other.join(", ")}`);
     const list = AI_CALLS_COLUMNS.join(", ");
