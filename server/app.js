@@ -725,7 +725,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
           const recipeId = writeRecipe(req.household, recipe, rows);
           entry = addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: recipeId, title: meal.title, note: "", have: onHand });
         }
-        for (const row of toBuy) addExtra.run(req.household, week, ingredientLabel(row).slice(0, 120), entry.id);
+        for (const row of toBuy) addExtra.run(req.household, week, displayLabel(row).slice(0, 120), entry.id);
         return entry;
       });
     });

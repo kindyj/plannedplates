@@ -1492,6 +1492,28 @@ test("an estimate missing or out of range is left out, and answers line up with 
   assert.deepEqual(out, [{ price: null, kind: "food" }, { price: 3.46, kind: "food" }, { price: null, kind: "household" }, null]);
 });
 
+test("an item still to buy from a placed suggestion is stored as it was shown, with a plural unit above 1", async () => {
+  const { token } = await signUp();
+  const meal = {
+    date: "2026-12-09",
+    slot: "dinner",
+    title: "Bean chili",
+    servings: 4,
+    steps: ["Simmer."],
+    ingredients: [
+      { quantity: 1, unit: "cup", name: "rice", section: "pantry", on_hand: true },
+      { quantity: 2, unit: "can", name: "black beans", section: "pantry", on_hand: false },
+      { quantity: 1, unit: "can", name: "corn", section: "pantry", on_hand: false },
+      { quantity: 2, unit: "lb", name: "ground beef", section: "meat", on_hand: false },
+    ],
+  };
+  assert.equal((await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [meal] } })).status, 201);
+  const extras = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras.map((e) => e.name);
+  assert.deepEqual(extras, ["2 cans black beans", "1 can corn", "2 lb ground beef"]);
+  const lines = (await call("GET", "/weeks/2026-12-07/orders", { token })).body.orders.flatMap((o) => o.items.map((i) => i.label));
+  assert.deepEqual(lines.sort(), ["1 can corn", "2 cans black beans", "2 lb ground beef"]);
+});
+
 test("prices are estimated once, corrected by the person, and the week's orders follow them", async () => {
   const person = await signUp();
   const { token } = person;
