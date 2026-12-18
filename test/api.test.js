@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1088,6 +1089,51 @@ test("the website serves its files, the app's page for a screen, and 404 for a f
     }
     for (const missing of ["/apple-touch-icon.png", "/sw.js", "/_expo/static/js/web/old-1234.js"]) {
       assert.equal((await get(missing)).status, 404, missing);
+    }
+  } finally {
+    await new Promise((resolve) => site.close(resolve));
+    rmSync(webDir, { recursive: true, force: true });
+  }
+});
+
+test("every response carries a Content-Security-Policy that allows only the site's own scripts and styles", async () => {
+  const webDir = mkdtempSync(join(tmpdir(), "plates-web-"));
+  const reset = "\n      html, body { height: 100%; }\n      #root { display: flex; }\n    ";
+  writeFileSync(
+    join(webDir, "index.html"),
+    `<title>PlannedPlates</title><style id="expo-reset">${reset}</style><script src="/_expo/static/js/web/entry-1.js" defer></script>`,
+  );
+  writeFileSync(join(webDir, "manifest.json"), JSON.stringify({ name: "PlannedPlates" }));
+  const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", webDir });
+  const site = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const get = (path) => fetch(`http://127.0.0.1:${site.address().port}${path}`);
+  const sha256 = (text) => `'sha256-${createHash("sha256").update(text, "utf8").digest("base64")}'`;
+  const directives = (header) =>
+    Object.fromEntries(header.split(";").map((d) => d.trim().split(/\s+/)).map(([name, ...values]) => [name, values]));
+  try {
+    const page = await get("/recipe/12");
+    const served = (await page.text()).match(/<style[^>]*>([\s\S]*?)<\/style>/)[1];
+    assert.equal(served, reset);
+    const expected = {
+      "default-src": ["'self'"],
+      "script-src": ["'self'"],
+      // The page's own style block, by the hash of the text served, and the
+      // empty block react-native-web adds at run time.
+      "style-src": ["'self'", sha256(served), sha256("")],
+      "img-src": ["'self'"],
+      "font-src": ["'self'"],
+      "connect-src": ["'self'"],
+      "object-src": ["'none'"],
+      "base-uri": ["'none'"],
+      "form-action": ["'self'"],
+      "frame-ancestors": ["'none'"],
+    };
+    for (const path of ["/", "/recipe/12", "/manifest.json", "/sw.js", "/api/me", "/api/no-such-route"]) {
+      const header = (await get(path)).headers.get("content-security-policy");
+      assert.ok(header, path);
+      assert.deepEqual(directives(header), expected, path);
     }
   } finally {
     await new Promise((resolve) => site.close(resolve));
