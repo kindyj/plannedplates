@@ -19,7 +19,7 @@ Weekly meal planner for phones: a week's plan, a recipe library, a grocery list 
 
 ## Commands
 
-- `npm test` runs the server tests (about 5 seconds; every sign-up hashes a password at the real cost).
+- `npm test` runs the server tests (about 20 seconds; every sign-up hashes a password at the real cost).
 - `npm run build:web` exports the client to `client/dist`, which `npm start` serves. The server reads `client/dist` from disk, so rebuild after a client change.
 - `npm start` runs on port 3000 and reads `.env` if present. `.env.example` lists every setting.
 - In `client/`: `npx tsc --noEmit` and `npx expo lint`. Both must be clean before a change is done.
