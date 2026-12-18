@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import express from "express";
 import { z } from "zod";
@@ -137,6 +138,28 @@ export const TITLES_SQL = `SELECT title, role FROM (
   ) GROUP BY lower(title), role ORDER BY max(id) DESC LIMIT 200`;
 const entryOut = (row) => row && { ...row, have: row.have === 1 };
 
+// The website's Content-Security-Policy: scripts, styles and everything else
+// come from this site alone. Two inline style blocks are allowed, each by its
+// hash: every <style> block in the page served (the export's style reset),
+// read from the file at start-up, and an empty one, which react-native-web
+// adds at run time and then fills through the CSSOM.
+export function contentSecurityPolicy(page) {
+  const hash = (text) => `'sha256-${createHash("sha256").update(text, "utf8").digest("base64")}'`;
+  const inline = [...page.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => hash(m[1]));
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    ["style-src 'self'", ...new Set([...inline, hash("")])].join(" "),
+    "img-src 'self'",
+    "font-src 'self'",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+}
+
 export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsOrigin, visitorHeader, now = Date.now }) {
   const app = express();
   app.disable("x-powered-by");
@@ -147,7 +170,11 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // Reachable so that a test can see what the hourly tidy forgets.
   app.throttles = { signInByEmail, authByAddress, mailByAddress };
 
+  const page = webDir && existsSync(join(webDir, "index.html")) ? readFileSync(join(webDir, "index.html"), "utf8") : "";
+  const csp = contentSecurityPolicy(page);
+
   app.use((req, res, next) => {
+    res.set("Content-Security-Policy", csp);
     res.set("X-Content-Type-Options", "nosniff");
     res.set("Referrer-Policy", "no-referrer");
     res.set("X-Frame-Options", "DENY");
