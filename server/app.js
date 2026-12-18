@@ -6,7 +6,7 @@ import { z } from "zod";
 import { bearerToken, hashPassword, hashToken, newToken, SESSION_DAYS, verifyPassword } from "./auth.js";
 import { addDays, daysBetween, isDate, weekDates, weekdayName, weekStartOf } from "./dates.js";
 import { transaction } from "./db.js";
-import { buildGroceryList, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, SECTIONS } from "./ingredients.js";
+import { buildGroceryList, displayLabel, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, SECTIONS } from "./ingredients.js";
 import { buildOrders, factKey, mergeLines } from "./batches.js";
 import { AiError, SLOTS } from "./suggest.js";
 import { createThrottle } from "./throttle.js";
@@ -752,7 +752,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
           const recipeId = writeRecipe(req.household, recipe, rows);
           entry = addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: recipeId, title: meal.title, note: "", have: onHand });
         }
-        for (const row of toBuy) addExtra.run(req.household, week, ingredientLabel(row).slice(0, 120), entry.id);
+        for (const row of toBuy) addExtra.run(req.household, week, displayLabel(row).slice(0, 120), entry.id);
         return entry;
       });
     });
@@ -1515,7 +1515,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     key: item.key,
     keys: item.keys,
     name: item.name,
-    label: ingredientLabel(item),
+    label: displayLabel(item),
     day: item.day,
     price: item.price,
     price_set: item.price_set,

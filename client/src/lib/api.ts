@@ -1,6 +1,8 @@
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 
+import { pluralUnit } from './plural.mjs';
+
 // On the website the API is the page's own origin. The iPhone app has no
 // origin, so it is built with the site's address.
 const BASE = process.env.EXPO_PUBLIC_API_URL ?? (Platform.OS === 'web' ? '' : 'https://plannedplates.com');
@@ -140,5 +142,5 @@ export function formatIngredient(i: Ingredient) {
   const fraction = fractions[String(Math.round((i.quantity - whole) * 100) / 100)];
   const amount =
     i.quantity === whole ? String(whole) : fraction ? `${whole ? `${whole} ` : ''}${fraction}` : String(Math.round(i.quantity * 100) / 100);
-  return [amount, i.unit, i.name].filter(Boolean).join(' ');
+  return [amount, pluralUnit(i.unit, i.quantity), i.name].filter(Boolean).join(' ');
 }

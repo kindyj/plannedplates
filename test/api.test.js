@@ -1538,6 +1538,28 @@ test("an estimate missing or out of range is left out, and answers line up with 
   assert.deepEqual(out, [{ price: null, kind: "food" }, { price: 3.46, kind: "food" }, { price: null, kind: "household" }, null]);
 });
 
+test("an item still to buy from a placed suggestion is stored as it was shown, with a plural unit above 1", async () => {
+  const { token } = await signUp();
+  const meal = {
+    date: "2026-12-09",
+    slot: "dinner",
+    title: "Bean chili",
+    servings: 4,
+    steps: ["Simmer."],
+    ingredients: [
+      { quantity: 1, unit: "cup", name: "rice", section: "pantry", on_hand: true },
+      { quantity: 2, unit: "can", name: "black beans", section: "pantry", on_hand: false },
+      { quantity: 1, unit: "can", name: "corn", section: "pantry", on_hand: false },
+      { quantity: 2, unit: "lb", name: "ground beef", section: "meat", on_hand: false },
+    ],
+  };
+  assert.equal((await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [meal] } })).status, 201);
+  const extras = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras.map((e) => e.name);
+  assert.deepEqual(extras, ["2 cans black beans", "1 can corn", "2 lb ground beef"]);
+  const lines = (await call("GET", "/weeks/2026-12-07/orders", { token })).body.orders.flatMap((o) => o.items.map((i) => i.label));
+  assert.deepEqual(lines.sort(), ["1 can corn", "2 cans black beans", "2 lb ground beef"]);
+});
+
 test("prices are estimated once, corrected by the person, and the week's orders follow them", async () => {
   const person = await signUp();
   const { token } = person;
@@ -1558,7 +1580,7 @@ test("prices are estimated once, corrected by the person, and the week's orders 
   assert.equal(week.minimum, 35);
   assert.equal(week.unknown, 5);
   assert.deepEqual(week.orders.map((o) => [o.items.map((i) => i.label).sort(), o.total, o.short]), [
-    [["2 can black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza", "Steak"], 0, true],
+    [["2 cans black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza", "Steak"], 0, true],
   ]);
 
   assert.equal((await estimate()).status, 403, "needs a confirmed email");
@@ -1575,7 +1597,7 @@ test("prices are estimated once, corrected by the person, and the week's orders 
   assert.equal(week.unknown, 0);
   assert.deepEqual(
     week.orders.map((o) => [o.days, o.items.map((i) => i.label).sort(), o.total]),
-    [[["2026-12-07", "2026-12-08", "2026-12-10", "2026-12-12"], ["2 can black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza", "Steak"], 44]],
+    [[["2026-12-07", "2026-12-08", "2026-12-10", "2026-12-12"], ["2 cans black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza", "Steak"], 44]],
   );
   assert.equal(week.orders[0].items.find((i) => i.name === "Dish soap").kind, "household");
 
@@ -1620,7 +1642,7 @@ test("prices are estimated once, corrected by the person, and the week's orders 
   assert.equal(marks(), 0);
   assert.equal((await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys, placed: true } })).status, 200);
   week = await orders();
-  assert.deepEqual(week.ordered.map((i) => i.label).sort(), ["2 can black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza"]);
+  assert.deepEqual(week.ordered.map((i) => i.label).sort(), ["2 cans black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza"]);
   assert.deepEqual(week.orders.map((o) => [o.items.map((i) => i.name), o.total, o.short]), [[["Steak"], 32.5, true]]);
 
   // An added item that is deleted takes its mark with it: the next item added is not shown as ordered.

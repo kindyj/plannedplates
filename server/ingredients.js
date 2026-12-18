@@ -1,3 +1,5 @@
+import { pluralUnit } from "../client/src/lib/plural.mjs";
+
 export const SECTIONS = ["produce", "meat", "dairy", "bakery", "pantry", "frozen", "other"];
 
 const UNIT_ALIASES = {
@@ -91,6 +93,12 @@ export function parseIngredients(text) {
 // One ingredient as a person would write it on a list: "1.5 cup rice", "salt".
 export function ingredientLabel({ quantity, unit, name }) {
   return [quantity == null ? "" : String(Math.round(quantity * 100) / 100), unit, name].filter(Boolean).join(" ");
+}
+
+// The same line as it is shown: a spelled-out unit is plural above 1. Not for
+// storing; a stored line is written by `ingredientLabel`.
+export function displayLabel({ quantity, unit, name }) {
+  return ingredientLabel({ quantity, unit: pluralUnit(unit, quantity), name });
 }
 
 export function groceryKey(name, unit) {
