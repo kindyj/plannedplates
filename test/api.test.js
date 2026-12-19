@@ -106,6 +106,10 @@ before(async () => {
   await new Promise((resolve) => {
     server = app.listen(0, "127.0.0.1", resolve);
   });
+  // The server closes a connection left idle for 5 seconds. The test process
+  // can stall longer than that (database tests that block, a busy machine), and
+  // the next request then goes down a pooled connection that is already gone.
+  server.keepAliveTimeout = 0;
   base = `http://127.0.0.1:${server.address().port}/api`;
 });
 
