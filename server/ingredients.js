@@ -34,36 +34,47 @@ const SECTION_BY_WORD = new Map(
   Object.entries(SECTION_WORDS).flatMap(([section, words]) => words.split(" ").map((w) => [w, section])),
 );
 
-// Foods bought by these names, read by the same last-word and meat-first rules.
-// Each is a food only when the name is not also a preserved, dried, ground,
-// candied or prepared form of it ("pumpkin seeds", "mango chutney", "crab
-// cakes", "split peas"); such a name is read as it was before these words.
-const FOOD_WORDS = {
+// Foods whose name used to fall to the pantry. Each is written as one person
+// types it, in the singular; a plural matches it too. A name is one of these
+// only when every other word in it leaves the food the same food (below).
+const LISTED_FOODS = {
   produce:
-    "grape grapes strawberry strawberries blueberry blueberries cherry cherries peach peaches pear plum pineapple mango kiwi watermelon cantaloupe grapefruit clementine shallot yam jalapeno arugula chard greens sprout pumpkin eggplant asparagus peas beet radish radishes turnip parsnip leek artichoke okra mint dill thyme rosemary sage oregano chive chives tarragon lemongrass watercress frisee mache gai kohlrabi jicama celeriac daikon microgreens choy choi bokchoy",
-  meat: "salami prosciutto pepperoni chorizo brisket cod tilapia halibut trout catfish scallop crab lobster mussel clam",
+    "grape strawberry blueberry cherry peach pear plum pineapple mango kiwi watermelon cantaloupe grapefruit clementine shallot yam jalapeno arugula spring-mix swiss-chard collard-green mustard-green brussels-sprout pumpkin eggplant asparagus green-bean snap-pea pea beet radish turnip parsnip leek artichoke okra mint dill thyme rosemary sage oregano chive tarragon lemongrass watercress frisee mache gai-lan kohlrabi jicama celeriac daikon microgreen bean-sprout pak-choy pak-choi choy-sum bokchoy",
+  meat: "salami prosciutto pepperoni hot-dog chorizo brisket cod tilapia halibut trout catfish scallop crab lobster mussel clam",
   dairy: "feta ricotta brie gruyere provolone",
-  bakery: "naan croissant ciabatta brioche",
+  bakery: "naan croissant ciabatta brioche english-muffin",
 };
-const FOOD_BY_WORD = new Map(
-  Object.entries(FOOD_WORDS).flatMap(([section, words]) => words.split(" ").map((w) => [w, section])),
-);
-const PREPARED_WORDS = new Set(
-  "seed seeds puree pie filling chocolate chip chips candy candies maraschino cake cakes chowder bisque pickle pickles pickled jam jelly preserves chutney salsa juice extract tea syrup sugar split eyed ground rubbed weed pigeon muffin muffins cola soda cobbler candied jarred honey noodles hearts marinated crushed fried crispy spice".split(" "),
+const LISTED_FOOD_PARTS = Object.entries(LISTED_FOODS)
+  .flatMap(([section, names]) => names.split(" ").map((name) => ({ section, parts: name.split("-") })));
+const PLAIN_WORDS = new Set(
+  "fresh baby sliced chopped diced minced large small medium whole ripe organic raw leaves leaf sprigs sprig fillet fillets bunch bunches head heads pint pints of lb lbs pound pounds oz ounce ounces cup cups g kg".split(" "),
 );
 
-// Two-word names whose words alone are not a food ("green", "hot", "spring"),
-// or that hold a meat word and are not meat ("crab apple").
-const PHRASE_SECTIONS = new Map([
-  ["green beans", "produce"],
-  ["green bean", "produce"],
-  ["spring mix", "produce"],
-  ["hot dogs", "meat"],
-  ["crab apple", "produce"],
-  ["crab apples", "produce"],
-  ["english muffins", "bakery"],
-  ["english muffin", "bakery"],
-]);
+// Whether a typed word is this word or its plural.
+function isForm(word, part) {
+  if (word === part || word === `${part}s` || word === `${part}es`) return true;
+  return part.endsWith("y") && word === `${part.slice(0, -1)}ies`;
+}
+
+// The section of a name that is one of the listed foods and nothing else but
+// words that leave it the same food ("2 lb fresh cod fillets"); otherwise
+// undefined, and the name is guessed as before. A name that holds any other
+// word ("pumpkin pie", "mint gum", "crab and spinach dip", "1 can peaches") is
+// not the food itself, whatever the word.
+function listedFoodSection(words) {
+  let found;
+  for (let i = 0; i < words.length; ) {
+    if (PLAIN_WORDS.has(words[i])) {
+      i++;
+      continue;
+    }
+    const food = LISTED_FOOD_PARTS.find(({ parts }) => parts.every((part, k) => isForm(words[i + k], part)));
+    if (!food || found) return undefined;
+    found = food;
+    i += food.parts.length;
+  }
+  return found?.section;
+}
 
 // Fennel is a vegetable, but its seeds and ground form are spices. A name with
 // one of these words in it is read as it was before fennel was a produce word.
@@ -81,29 +92,17 @@ function singular(word) {
 // bought as that meat ("chicken and broccoli", "lemon chicken"); with no meat
 // word, the last word that names a food decides, because the last word is what
 // is bought ("garlic bread" is bread, "corn tortillas" are tortillas).
-export function guessSection(name) {
+export function guessSection(name, unit = "") {
   const words = name.toLowerCase().match(/[a-z]+/g) ?? [];
   if (words.includes("frozen")) return "frozen";
   if (words.some((w) => ["canned", "dried", "powder", "sauce", "soup", "paste", "broth", "stock", "oil"].includes(w))) {
     return "pantry";
   }
+  // A canned or jarred line is shelved as it was before the listed foods.
+  const listed = unit === "can" ? undefined : listedFoodSection(words);
+  if (listed) return listed;
   const spiced = words.includes("fennel") && words.some((w) => SPICE_FORM_WORDS.has(w));
-  // A phrase's own words ("english muffins") do not make a name prepared.
-  const phraseAt = words.map((word, i) => PHRASE_SECTIONS.get(`${word} ${words[i + 1]}`));
-  const inPhrase = (i) => phraseAt[i] !== undefined || phraseAt[i - 1] !== undefined;
-  const prepared = words.some((w, i) => PREPARED_WORDS.has(w) && !inPhrase(i));
-  const sections = [];
-  words.forEach((word, i) => {
-    if (spiced && word === "fennel") return;
-    const section =
-      SECTION_BY_WORD.get(word) ??
-      SECTION_BY_WORD.get(singular(word)) ??
-      (prepared ? undefined : (FOOD_BY_WORD.get(word) ?? FOOD_BY_WORD.get(singular(word))));
-    // A phrase is placed where it starts, so the last word still decides.
-    const phrase = prepared ? undefined : phraseAt[i];
-    if (phrase) sections.push(phrase);
-    else if (section) sections.push(section);
-  });
+  const sections = words.filter((w) => !(spiced && w === "fennel")).map((word) => SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word))).filter(Boolean);
   return sections.includes("meat") ? "meat" : (sections.at(-1) ?? "pantry");
 }
 
@@ -129,7 +128,7 @@ export function parseIngredientLine(line) {
   if (!Number.isFinite(quantity) || quantity <= 0) {
     return { quantity: null, unit: "", name: text, section: guessSection(text) };
   }
-  return { quantity, unit: unit && rest.length ? unit : "", name, section: guessSection(name) };
+  return { quantity, unit: unit && rest.length ? unit : "", name, section: guessSection(name, unit) };
 }
 
 export function parseIngredients(text) {
