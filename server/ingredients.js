@@ -34,6 +34,48 @@ const SECTION_BY_WORD = new Map(
   Object.entries(SECTION_WORDS).flatMap(([section, words]) => words.split(" ").map((w) => [w, section])),
 );
 
+// Foods whose name used to fall to the pantry. Each is written as one person
+// types it, in the singular; a plural matches it too. A name is one of these
+// only when every other word in it leaves the food the same food (below).
+const LISTED_FOODS = {
+  produce:
+    "grape strawberry blueberry cherry peach pear plum pineapple mango kiwi watermelon cantaloupe grapefruit clementine shallot yam jalapeno arugula spring-mix swiss-chard collard-green mustard-green brussels-sprout pumpkin eggplant asparagus green-bean snap-pea pea beet radish turnip parsnip leek artichoke okra mint dill thyme rosemary sage oregano chive tarragon lemongrass watercress frisee mache gai-lan kohlrabi jicama celeriac daikon microgreen bean-sprout pak-choy pak-choi choy-sum bokchoy",
+  meat: "salami prosciutto pepperoni hot-dog chorizo brisket cod tilapia halibut trout catfish scallop crab lobster mussel clam",
+  dairy: "feta ricotta brie gruyere provolone",
+  bakery: "naan croissant ciabatta brioche english-muffin",
+};
+const LISTED_FOOD_PARTS = Object.entries(LISTED_FOODS)
+  .flatMap(([section, names]) => names.split(" ").map((name) => ({ section, parts: name.split("-") })));
+const PLAIN_WORDS = new Set(
+  "fresh baby sliced chopped diced minced large small medium whole ripe organic raw leaves leaf sprigs sprig fillet fillets bunch bunches head heads pint pints of lb lbs pound pounds oz ounce ounces cup cups g kg".split(" "),
+);
+
+// Whether a typed word is this word or its plural.
+function isForm(word, part) {
+  if (word === part || word === `${part}s` || word === `${part}es`) return true;
+  return part.endsWith("y") && word === `${part.slice(0, -1)}ies`;
+}
+
+// The section of a name that is one of the listed foods and nothing else but
+// words that leave it the same food ("2 lb fresh cod fillets"); otherwise
+// undefined, and the name is guessed as before. A name that holds any other
+// word ("pumpkin pie", "mint gum", "crab and spinach dip", "1 can peaches") is
+// not the food itself, whatever the word.
+function listedFoodSection(words) {
+  let found;
+  for (let i = 0; i < words.length; ) {
+    if (PLAIN_WORDS.has(words[i])) {
+      i++;
+      continue;
+    }
+    const food = LISTED_FOOD_PARTS.find(({ parts }) => parts.every((part, k) => isForm(words[i + k], part)));
+    if (!food || found) return undefined;
+    found = food;
+    i += food.parts.length;
+  }
+  return found?.section;
+}
+
 // Fennel is a vegetable, but its seeds and ground form are spices. A name with
 // one of these words in it is read as it was before fennel was a produce word.
 const SPICE_FORM_WORDS = new Set(["seed", "seeds", "ground", "pollen"]);
@@ -50,12 +92,15 @@ function singular(word) {
 // bought as that meat ("chicken and broccoli", "lemon chicken"); with no meat
 // word, the last word that names a food decides, because the last word is what
 // is bought ("garlic bread" is bread, "corn tortillas" are tortillas).
-export function guessSection(name) {
+export function guessSection(name, unit = "") {
   const words = name.toLowerCase().match(/[a-z]+/g) ?? [];
   if (words.includes("frozen")) return "frozen";
   if (words.some((w) => ["canned", "dried", "powder", "sauce", "soup", "paste", "broth", "stock", "oil"].includes(w))) {
     return "pantry";
   }
+  // A canned or jarred line is shelved as it was before the listed foods.
+  const listed = unit === "can" ? undefined : listedFoodSection(words);
+  if (listed) return listed;
   const spiced = words.includes("fennel") && words.some((w) => SPICE_FORM_WORDS.has(w));
   const sections = words.filter((w) => !(spiced && w === "fennel")).map((word) => SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word))).filter(Boolean);
   return sections.includes("meat") ? "meat" : (sections.at(-1) ?? "pantry");
@@ -83,7 +128,7 @@ export function parseIngredientLine(line) {
   if (!Number.isFinite(quantity) || quantity <= 0) {
     return { quantity: null, unit: "", name: text, section: guessSection(text) };
   }
-  return { quantity, unit: unit && rest.length ? unit : "", name, section: guessSection(name) };
+  return { quantity, unit: unit && rest.length ? unit : "", name, section: guessSection(name, unit) };
 }
 
 export function parseIngredients(text) {
