@@ -367,3 +367,34 @@ test("a line is shown with a plural unit but stored and keyed as it was", () => 
   assert.equal(list[0].name, "onion");
   assert.equal(list[0].unit, "");
 });
+
+test("raspberries and blackberries are produce", () => {
+  assert.equal(guessSection("raspberries"), "produce");
+  assert.equal(guessSection("raspberry"), "produce");
+  assert.equal(guessSection("blackberries"), "produce");
+  assert.equal(guessSection("blackberry"), "produce");
+  assert.equal(guessSection("fresh raspberries"), "produce");
+  assert.equal(guessSection("1 pint blackberries"), "produce");
+  assert.equal(parseIngredients("1 pint raspberries")[0].section, "produce");
+  assert.equal(parseIngredients("2 cups blackberries")[0].section, "produce");
+  assert.equal(parseIngredients("6 oz fresh blackberries")[0].section, "produce");
+});
+
+test("a name that holds raspberry or blackberry and is something else stays where it was", () => {
+  const pantry = [
+    "raspberry jam", "blackberry preserves", "raspberry jelly", "blackberry jelly", "raspberry vinaigrette", "raspberry tea",
+    "raspberry leaf tea", "raspberry leaves", "raspberry leaf", "blackberry leaves", "raspberry syrup", "blackberry syrup",
+    "raspberry sorbet", "raspberry pie", "blackberry pie", "raspberry extract", "blackberry liqueur", "raspberry vinegar",
+    "dried raspberries", "dried blackberries", "canned blackberries", "raspberry preserves", "blackberry cobbler",
+  ];
+  for (const name of pantry) {
+    assert.equal(guessSection(name), "pantry", name);
+  }
+  assert.equal(guessSection("raspberry yogurt"), "dairy");
+  assert.equal(guessSection("blackberry yogurt"), "dairy");
+  assert.equal(guessSection("frozen raspberries"), "frozen");
+  assert.equal(guessSection("frozen blackberries"), "frozen");
+  for (const line of ["1 can blackberries", "2 cans raspberries", "1 (6 oz) can raspberries", "1 jar raspberry jam", "2 jars blackberry preserves"]) {
+    assert.equal(parseIngredients(line)[0].section, "pantry", line);
+  }
+});

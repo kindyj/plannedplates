@@ -44,7 +44,7 @@ const LISTED_FOODS = {
   produce: {
     herb: "mint dill thyme rosemary sage oregano chive chives tarragon lemongrass",
     leafy: "arugula spring-mix swiss-chard collard-green mustard-green watercress frisee mache gai-lan microgreen pak-choy pak-choi choy-sum bokchoy",
-    fruit: "grape strawberry blueberry cherry peach pear plum pineapple mango kiwi watermelon cantaloupe grapefruit clementine pumpkin eggplant",
+    fruit: "grape strawberry blueberry raspberry blackberry cherry peach pear plum pineapple mango kiwi watermelon cantaloupe grapefruit clementine pumpkin eggplant",
     vegetable: "shallot yam jalapeno brussels-sprout asparagus green-bean snap-pea pea beet radish turnip parsnip leek artichoke okra kohlrabi jicama celeriac daikon bean-sprout",
   },
   meat: {
