@@ -181,6 +181,160 @@ test("fennel seeds and ground fennel stay in the pantry", () => {
   assert.equal(guessSection("fennel seed sausage"), "meat");
 });
 
+test("fruit, vegetables and fresh herbs that were falling to the pantry are produce", () => {
+  const names = [
+    "grapes", "strawberries", "blueberries", "cherries", "peaches", "pears", "plums", "pineapple", "mango", "kiwi",
+    "watermelon", "cantaloupe", "grapefruit", "clementines", "shallots", "yams", "jalapeno", "arugula", "spring mix",
+    "swiss chard", "collard greens", "mustard greens", "brussels sprouts", "pumpkin", "eggplant", "asparagus",
+    "green beans", "snap peas", "peas", "beets", "radishes", "turnips", "parsnips", "leeks", "artichokes", "okra",
+    "mint", "dill", "thyme", "rosemary", "sage", "oregano", "chives", "tarragon", "lemongrass", "watercress", "frisee",
+    "mache", "gai lan", "kohlrabi", "jicama", "celeriac", "daikon", "microgreens", "bean sprouts",
+    "pak choy", "pak choi", "choy sum", "bokchoy",
+  ];
+  for (const name of names) {
+    assert.equal(guessSection(name), "produce", name);
+  }
+});
+
+test("meat and fish names that were falling to the pantry are meat", () => {
+  const names = [
+    "salami", "prosciutto", "pepperoni", "hot dogs", "chorizo", "brisket", "cod", "tilapia", "halibut", "trout",
+    "catfish", "scallops", "crab", "lobster", "mussels", "clams",
+  ];
+  for (const name of names) {
+    assert.equal(guessSection(name), "meat", name);
+  }
+});
+
+test("cheeses and breads that were falling to the pantry are dairy and bakery", () => {
+  for (const name of ["feta", "ricotta", "brie", "gruyere", "provolone"]) {
+    assert.equal(guessSection(name), "dairy", name);
+  }
+  for (const name of ["naan", "croissants", "ciabatta", "brioche", "english muffins"]) {
+    assert.equal(guessSection(name), "bakery", name);
+  }
+});
+
+test("a listed food is read in the singular, the plural and with a size or a cut", () => {
+  const produce = [
+    "grape", "strawberry", "blueberry", "cherry", "peach", "pear", "plum", "clementine", "shallot", "yam", "mangoes", "kiwis",
+    "jalapenos", "collard green", "mustard green", "brussels sprout", "green bean", "snap pea", "pea", "beet", "radish",
+    "turnip", "parsnip", "leek", "artichoke", "chive", "microgreen", "bean sprout",
+  ];
+  for (const name of produce) {
+    assert.equal(guessSection(name), "produce", name);
+  }
+  for (const name of ["hot dog", "scallop", "mussel", "clam", "crabs", "lobsters"]) {
+    assert.equal(guessSection(name), "meat", name);
+  }
+  for (const name of ["croissant", "english muffin", "naans"]) {
+    assert.equal(guessSection(name), "bakery", name);
+  }
+  assert.equal(guessSection("hot dog buns"), "bakery");
+  assert.equal(guessSection("brioche buns"), "bakery");
+});
+
+test("each word that leaves a listed food the same food keeps it that food", () => {
+  const plain = "fresh baby sliced chopped diced minced large small medium whole ripe organic raw leaves leaf sprigs sprig fillet fillets bunch bunches head heads pint pints of lb lbs pound pounds oz ounce ounces cup cups g kg".split(" ");
+  for (const word of plain) {
+    assert.equal(guessSection(`${word} cod`), "meat", word);
+  }
+  assert.equal(guessSection("1 lb fresh cod fillets"), "meat");
+  assert.equal(guessSection("2 bunches of fresh dill"), "produce");
+  assert.equal(guessSection("mint leaves"), "produce");
+});
+
+test("a canned or jarred line is shelved as it was", () => {
+  for (const text of ["1 can pumpkin", "1 (15 oz) can pumpkin", "1 can peaches", "2 cans peas", "1 can artichokes", "1 can crab", "1 can clams", "1 jar artichokes"]) {
+    assert.equal(parseIngredients(text)[0].section, "pantry", text);
+  }
+  assert.equal(parseIngredients("1 lb peaches")[0].section, "produce");
+  assert.equal(parseIngredients("2 cups blueberries")[0].section, "produce");
+  assert.equal(parseIngredients("1 can corn")[0].section, guessSection("corn"));
+});
+
+test("a name that holds a listed food and is something else stays where it was", () => {
+  const pantry = [
+    "pumpkin seeds", "pumpkin puree", "pumpkin pie filling", "pumpkin pie", "pumpkin ravioli", "mint chocolate chips",
+    "split peas", "wasabi peas", "black eyed peas", "crab cakes", "crab boil seasoning", "dill pickles", "dill dip",
+    "artichoke dip", "dried oregano", "ground sage", "rosemary crackers", "breath mints", "mint gum", "cherry coke",
+    "peach rings", "grape nuts", "blueberry pancake mix", "mango sorbet", "mango chutney", "mango juice", "pineapple juice",
+    "pineapple chunks", "maraschino cherries", "cherry pie filling", "tarragon vinegar", "lobster base", "clam chowder",
+    "lobster bisque", "beet sugar", "canned peaches", "canned green beans", "hot dogs and beans", "pepperoni pizza",
+    "crab rangoon", "jalapeno poppers", "shirataki yams", "candied yams", "peach cobbler", "thyme honey",
+  ];
+  for (const name of pantry) {
+    assert.equal(guessSection(name), "pantry", name);
+  }
+  assert.equal(guessSection("frozen peas"), "frozen");
+  assert.equal(guessSection("frozen green beans"), "frozen");
+  assert.equal(guessSection("frozen crab cakes"), "frozen");
+});
+
+test("a name of a listed food with another food in it is guessed as before", () => {
+  assert.equal(guessSection("crab and spinach dip"), "produce");
+  assert.equal(guessSection("spinach and feta"), "produce");
+  assert.equal(guessSection("lobster roll"), "bakery");
+  assert.equal(guessSection("garlic naan"), "produce");
+  assert.equal(guessSection("salami and cheese"), "dairy");
+  assert.equal(guessSection("fennel salami"), "produce");
+  assert.equal(guessSection("plum tomatoes"), "produce");
+  assert.equal(guessSection("pumpkin bread"), "bakery");
+  assert.equal(guessSection("dijon mustard"), "pantry");
+  assert.equal(guessSection("chickpeas"), "pantry");
+  assert.equal(guessSection("crab apples"), "produce");
+  assert.equal(guessSection("thyme rosemary"), "pantry");
+  assert.equal(guessSection("cod crab"), "pantry");
+  assert.equal(guessSection("sausage"), "meat");
+  assert.equal(guessSection("swiss cheese"), "dairy");
+});
+
+test("a herb is a mass word: its plural is another product and stays where it was", () => {
+  for (const name of ["mints", "sages", "dills", "thymes", "rosemarys", "oreganos", "tarragons", "lemongrasses"]) {
+    assert.equal(guessSection(name), "pantry", name);
+  }
+  assert.equal(guessSection("breath mints"), "pantry");
+  assert.equal(guessSection("mint"), "produce");
+  assert.equal(guessSection("chives"), "produce");
+  assert.equal(guessSection("mint leaves"), "produce");
+  assert.equal(guessSection("thyme sprigs"), "produce");
+  assert.equal(guessSection("1 bunch of dill"), "produce");
+  // A countable food keeps its plural.
+  assert.equal(guessSection("pears"), "produce");
+  assert.equal(guessSection("crabs"), "meat");
+});
+
+test("a leaf is not said of a fruit: grape leaves are a jar, not grapes", () => {
+  for (const name of ["grape leaves", "grape leaf", "pear leaves", "pumpkin leaves"]) {
+    assert.equal(guessSection(name), "pantry", name);
+  }
+  assert.equal(parseIngredients("1 jar grape leaves")[0].section, "pantry");
+  assert.equal(guessSection("grapes"), "produce");
+  assert.equal(guessSection("bunch of grapes"), "produce");
+  assert.equal(guessSection("arugula leaves"), "produce");
+  assert.equal(guessSection("mint leaves"), "produce");
+  assert.equal(guessSection("collard green leaves"), "produce");
+});
+
+test("a herb measured in spoons or pinches is the dried jar and stays where it was", () => {
+  const lines = [
+    "1 tsp oregano", "1 tsp thyme", "1 tsp sage", "1 tsp rosemary", "1 tsp dill", "1 tbsp chives", "1 tsp mint", "1 tsp tarragon",
+    "1 teaspoon oregano", "2 teaspoons thyme", "1 tablespoon chives", "2 tablespoons dill", "1/2 tsp rosemary", "1 pinch thyme",
+    "1 tsp lemongrass",
+  ];
+  for (const line of lines) {
+    assert.equal(parseIngredients(line)[0].section, "pantry", line);
+  }
+  // The same herb by the bunch, the cup or with no amount is the fresh one.
+  for (const line of ["1 bunch dill", "1/4 cup chives", "1 oz thyme", "2 sprigs rosemary", "thyme"]) {
+    assert.equal(parseIngredients(line)[0].section, "produce", line);
+  }
+  // A spoon of any other listed food is still that food.
+  assert.equal(parseIngredients("1 tbsp feta")[0].section, "dairy");
+  assert.equal(parseIngredients("1 tsp brie")[0].section, "dairy");
+  assert.equal(parseIngredients("1 tbsp arugula")[0].section, "produce");
+});
+
 test("a spelled-out unit is plural above 1 and singular up to 1", () => {
   assert.equal(pluralUnit("cup", 2), "cups");
   assert.equal(pluralUnit("cup", 1.5), "cups");
