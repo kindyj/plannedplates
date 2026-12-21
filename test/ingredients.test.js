@@ -289,6 +289,52 @@ test("a name of a listed food with another food in it is guessed as before", () 
   assert.equal(guessSection("swiss cheese"), "dairy");
 });
 
+test("a herb is a mass word: its plural is another product and stays where it was", () => {
+  for (const name of ["mints", "sages", "dills", "thymes", "rosemarys", "oreganos", "tarragons", "lemongrasses"]) {
+    assert.equal(guessSection(name), "pantry", name);
+  }
+  assert.equal(guessSection("breath mints"), "pantry");
+  assert.equal(guessSection("mint"), "produce");
+  assert.equal(guessSection("chives"), "produce");
+  assert.equal(guessSection("mint leaves"), "produce");
+  assert.equal(guessSection("thyme sprigs"), "produce");
+  assert.equal(guessSection("1 bunch of dill"), "produce");
+  // A countable food keeps its plural.
+  assert.equal(guessSection("pears"), "produce");
+  assert.equal(guessSection("crabs"), "meat");
+});
+
+test("a leaf is not said of a fruit: grape leaves are a jar, not grapes", () => {
+  for (const name of ["grape leaves", "grape leaf", "pear leaves", "pumpkin leaves"]) {
+    assert.equal(guessSection(name), "pantry", name);
+  }
+  assert.equal(parseIngredients("1 jar grape leaves")[0].section, "pantry");
+  assert.equal(guessSection("grapes"), "produce");
+  assert.equal(guessSection("bunch of grapes"), "produce");
+  assert.equal(guessSection("arugula leaves"), "produce");
+  assert.equal(guessSection("mint leaves"), "produce");
+  assert.equal(guessSection("collard green leaves"), "produce");
+});
+
+test("a herb measured in spoons or pinches is the dried jar and stays where it was", () => {
+  const lines = [
+    "1 tsp oregano", "1 tsp thyme", "1 tsp sage", "1 tsp rosemary", "1 tsp dill", "1 tbsp chives", "1 tsp mint", "1 tsp tarragon",
+    "1 teaspoon oregano", "2 teaspoons thyme", "1 tablespoon chives", "2 tablespoons dill", "1/2 tsp rosemary", "1 pinch thyme",
+    "1 tsp lemongrass",
+  ];
+  for (const line of lines) {
+    assert.equal(parseIngredients(line)[0].section, "pantry", line);
+  }
+  // The same herb by the bunch, the cup or with no amount is the fresh one.
+  for (const line of ["1 bunch dill", "1/4 cup chives", "1 oz thyme", "2 sprigs rosemary", "thyme"]) {
+    assert.equal(parseIngredients(line)[0].section, "produce", line);
+  }
+  // A spoon of any other listed food is still that food.
+  assert.equal(parseIngredients("1 tbsp feta")[0].section, "dairy");
+  assert.equal(parseIngredients("1 tsp brie")[0].section, "dairy");
+  assert.equal(parseIngredients("1 tbsp arugula")[0].section, "produce");
+});
+
 test("a spelled-out unit is plural above 1 and singular up to 1", () => {
   assert.equal(pluralUnit("cup", 2), "cups");
   assert.equal(pluralUnit("cup", 1.5), "cups");
