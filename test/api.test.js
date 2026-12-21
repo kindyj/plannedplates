@@ -10,7 +10,7 @@ import { buildOrders } from "../server/batches.js";
 import { recipesThatFit, recipesUsing, savedRecipeText } from "../server/ingredients.js";
 import Anthropic from "@anthropic-ai/sdk";
 import { AiError, createPricer, createSuggester, tidy, tidyPrices } from "../server/suggest.js";
-import { createThrottle } from "../server/throttle.js";
+import { addressKey, createThrottle } from "../server/throttle.js";
 import { addColumn, openDb } from "../server/db.js";
 
 // Drives the real HTTP API against an in-memory database, with email and the
@@ -1051,6 +1051,76 @@ test("behind a proxy, attempts are counted by the visitor the proxy names", asyn
   } finally {
     proxied.close();
   }
+});
+
+test("behind a proxy, IPv6 visitors in one /64 share a count, and an IPv4 address written as IPv6 counts as that address", async () => {
+  const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", visitorHeader: "cf-connecting-ip" });
+  const proxied = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const attempt = async (visitor) => {
+    const response = await fetch(`http://127.0.0.1:${proxied.address().port}/api/auth/signin`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": visitor },
+      body: "{}",
+    });
+    return response.status;
+  };
+  try {
+    for (let i = 1; i <= 40; i++) assert.equal(await attempt(`2001:db8:1:2::${i.toString(16)}`), 400);
+    assert.equal(await attempt("2001:DB8:1:2:8000:0:0:1"), 429, "another address in the same /64");
+    assert.equal(await attempt("2001:db8:1:3::1"), 400, "the next /64 is not shut out");
+
+    for (let i = 0; i < 40; i++) assert.equal(await attempt("203.0.113.9"), 400);
+    assert.equal(await attempt("::ffff:203.0.113.9"), 429, "the same IPv4 address written as IPv6");
+    assert.equal(await attempt("::ffff:203.0.113.10"), 400, "the next IPv4 address is not shut out");
+  } finally {
+    proxied.close();
+  }
+});
+
+test("a visitor's address is counted by IPv4 address or IPv6 /64, and anything else as it is", () => {
+  const same = (a, b) => assert.equal(addressKey(a), addressKey(b), `${a} and ${b} share a count`);
+  const apart = (a, b) => assert.notEqual(addressKey(a), addressKey(b), `${a} and ${b} are counted apart`);
+
+  // IPv4: each address is its own key, as written.
+  assert.equal(addressKey("203.0.113.7"), "203.0.113.7");
+  apart("203.0.113.7", "203.0.113.8");
+
+  // IPv6: the first 64 bits, however the address is written.
+  same("2001:db8:1:2::1", "2001:db8:1:2:ffff:ffff:ffff:ffff");
+  same("2001:db8:1:2::", "2001:db8:1:2:8000::"); // differ only in bit 65
+  apart("2001:db8:1:2::", "2001:db8:1:3::"); // differ only in bit 64
+  apart("2001:db8:1:2::", "2001:db8:1:102::");
+  apart("2001:db8:1:2::", "2001:db8:101:2::");
+  same("2001:DB8:1:2::1", "2001:db8:1:2::1");
+  same("2001:0db8:0001:0002:0:0:0:1", "2001:db8:1:2::1");
+  same("2001::1:2:3:4:5:6", "2001:0:1:2:3:4:5:6");
+  same("2001:0:1:2::", "2001:0:1:2:0:0:0:0");
+  same("1:2:3:4:5:6:7::", "1:2:3:4::");
+  same("::1:2:3:4:5:6:7", "0:1:2:3::");
+  same("2001:db8:1:2:3:4:203.0.113.7", "2001:db8:1:2::");
+  apart("2001:db8:1:2::", "2001:db8:1::2");
+  apart("::", "::1:0:0:0:0");
+  assert.equal(addressKey("2001:DB8:0:A::1"), "2001:db8:0:a::/64");
+
+  // A zone id is not part of the address.
+  same("fe80::1%eth0", "fe80::1");
+  same("2001:db8:1:2::1%1", "2001:db8:1:2::2");
+
+  // An IPv4 address written as IPv6 is that IPv4 address.
+  assert.equal(addressKey("::ffff:203.0.113.7"), "203.0.113.7");
+  assert.equal(addressKey("::FFFF:CB00:7107"), "203.0.113.7");
+  assert.equal(addressKey("0:0:0:0:0:ffff:203.0.113.7"), "203.0.113.7");
+  apart("::ffff:203.0.113.7", "::ffff:203.0.113.8");
+  apart("::ffff:203.0.113.7", "::fffe:203.0.113.7");
+  apart("::ffff:203.0.113.7", "1::ffff:203.0.113.7");
+
+  // Anything that is not an address is its own key, unchanged.
+  for (const value of ["", "not an address", " 203.0.113.7", "203.0.113.7 ", " 2001:db8::1", "2001:db8::1, 203.0.113.7", "[2001:db8::1]", "203.0.113.7:80", "1::2::3", "fe80::1%", "1:".repeat(8000), "f".repeat(16_000)]) {
+    assert.equal(addressKey(value), value);
+  }
+  assert.equal(addressKey(undefined), undefined);
 });
 
 test("a suggested meal is fitted to what a recipe may hold", () => {
