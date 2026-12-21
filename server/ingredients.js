@@ -34,6 +34,76 @@ const SECTION_BY_WORD = new Map(
   Object.entries(SECTION_WORDS).flatMap(([section, words]) => words.split(" ").map((w) => [w, section])),
 );
 
+// Foods whose name used to fall to the pantry, each with the kind of food it
+// is. Written as one person types it, in the singular. The kind decides which
+// forms and which plain words leave the name the same food (below).
+//   herb: a mass word, typed as it is: "mints" is sweets, not the herb.
+//   leafy: sold by the leaf or bunch; plural as typed.
+//   fruit, vegetable, fish, meat, dairy, bakery: countable; plural as typed.
+const LISTED_FOODS = {
+  produce: {
+    herb: "mint dill thyme rosemary sage oregano chive chives tarragon lemongrass",
+    leafy: "arugula spring-mix swiss-chard collard-green mustard-green watercress frisee mache gai-lan microgreen pak-choy pak-choi choy-sum bokchoy",
+    fruit: "grape strawberry blueberry cherry peach pear plum pineapple mango kiwi watermelon cantaloupe grapefruit clementine pumpkin eggplant",
+    vegetable: "shallot yam jalapeno brussels-sprout asparagus green-bean snap-pea pea beet radish turnip parsnip leek artichoke okra kohlrabi jicama celeriac daikon bean-sprout",
+  },
+  meat: {
+    meat: "salami prosciutto pepperoni hot-dog chorizo brisket",
+    fish: "cod tilapia halibut trout catfish scallop crab lobster mussel clam",
+  },
+  dairy: { dairy: "feta ricotta brie gruyere provolone" },
+  bakery: { bakery: "naan croissant ciabatta brioche english-muffin" },
+};
+const LISTED_FOOD_PARTS = Object.entries(LISTED_FOODS).flatMap(([section, kinds]) =>
+  Object.entries(kinds).flatMap(([kind, names]) =>
+    names.split(" ").map((name) => ({ section, kind, parts: name.split("-") })),
+  ),
+);
+// Words that leave a food the same food, with the kinds each is NOT said of.
+// Fruit is not sold by the leaf: "grape leaves" are a jarred product, not
+// grapes. A word with no kinds listed is said of every kind.
+const PLAIN_WORDS = new Map([
+  ...("fresh baby sliced chopped diced minced large small medium whole ripe organic raw of lb lbs pound pounds oz ounce ounces cup cups g kg pint pints sprigs sprig fillet fillets bunch bunches head heads".split(" ").map((w) => [w, []])),
+  ...["leaves", "leaf"].map((w) => [w, ["fruit"]]),
+]);
+// A herb measured in spoons or pinches is the dried jar in a recipe. Telling
+// dried from fresh in general is a separate piece of work; this keeps such a
+// line where it was.
+const DRY_HERB_UNITS = new Set(["tsp", "tbsp", "pinch"]);
+
+// Whether a typed word is this word or, for a kind that has one, its plural.
+function isForm(word, part, kind) {
+  if (word === part) return true;
+  if (kind === "herb") return false;
+  if (word === `${part}s` || word === `${part}es`) return true;
+  return part.endsWith("y") && word === `${part.slice(0, -1)}ies`;
+}
+
+// The section of a name that is one of the listed foods and nothing else but
+// words that leave it the same food ("2 lb fresh cod fillets"); otherwise
+// undefined, and the name is guessed as before. A name that holds any other
+// word ("pumpkin pie", "mint gum", "crab and spinach dip", "1 can peaches") is
+// not the food itself, whatever the word.
+function listedFoodSection(words, unit) {
+  let found;
+  const plain = [];
+  for (let i = 0; i < words.length; ) {
+    if (PLAIN_WORDS.has(words[i])) {
+      plain.push(words[i]);
+      i++;
+      continue;
+    }
+    const food = LISTED_FOOD_PARTS.find(({ parts, kind }) => parts.every((part, k) => isForm(words[i + k], part, kind)));
+    if (!food || found) return undefined;
+    found = food;
+    i += food.parts.length;
+  }
+  if (!found) return undefined;
+  if (found.kind === "herb" && DRY_HERB_UNITS.has(unit)) return undefined;
+  if (plain.some((w) => PLAIN_WORDS.get(w).includes(found.kind))) return undefined;
+  return found.section;
+}
+
 // Fennel is a vegetable, but its seeds and ground form are spices. A name with
 // one of these words in it is read as it was before fennel was a produce word.
 const SPICE_FORM_WORDS = new Set(["seed", "seeds", "ground", "pollen"]);
@@ -50,12 +120,15 @@ function singular(word) {
 // bought as that meat ("chicken and broccoli", "lemon chicken"); with no meat
 // word, the last word that names a food decides, because the last word is what
 // is bought ("garlic bread" is bread, "corn tortillas" are tortillas).
-export function guessSection(name) {
+export function guessSection(name, unit = "") {
   const words = name.toLowerCase().match(/[a-z]+/g) ?? [];
   if (words.includes("frozen")) return "frozen";
   if (words.some((w) => ["canned", "dried", "powder", "sauce", "soup", "paste", "broth", "stock", "oil"].includes(w))) {
     return "pantry";
   }
+  // A canned or jarred line is shelved as it was before the listed foods.
+  const listed = unit === "can" ? undefined : listedFoodSection(words, unit);
+  if (listed) return listed;
   const spiced = words.includes("fennel") && words.some((w) => SPICE_FORM_WORDS.has(w));
   const sections = words.filter((w) => !(spiced && w === "fennel")).map((word) => SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word))).filter(Boolean);
   return sections.includes("meat") ? "meat" : (sections.at(-1) ?? "pantry");
@@ -83,7 +156,7 @@ export function parseIngredientLine(line) {
   if (!Number.isFinite(quantity) || quantity <= 0) {
     return { quantity: null, unit: "", name: text, section: guessSection(text) };
   }
-  return { quantity, unit: unit && rest.length ? unit : "", name, section: guessSection(name) };
+  return { quantity, unit: unit && rest.length ? unit : "", name, section: guessSection(name, unit) };
 }
 
 export function parseIngredients(text) {
