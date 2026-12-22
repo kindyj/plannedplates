@@ -21,7 +21,7 @@ The site runs on Azure App Service behind Cloudflare. Set up on 2026-12-09.
 
 ## Deploying
 
-- `bash scripts/deploy.sh` from Git Bash at the repository's root, on `main` with nothing uncommitted. It runs the tests, builds the website, zips HEAD with `client/dist` added, and sends it. Azure runs `npm install` for the server itself.
+- `bash scripts/deploy.sh` from Git Bash at the repository's root, on `main` with nothing uncommitted. It fetches and refuses to run unless local `main` is the same commit as `origin/main`. It runs the tests, builds the website, zips HEAD with `client/dist` added, and sends it. Azure runs `npm install` for the server itself.
 - **Do not deploy within 5 minutes of changing a setting.** A setting change restarts the app and Kudu, its build service; a deploy sent meanwhile is cut off mid-build and the site then fails to start.
 - **Look at the plan's memory first.** The plan builds every deploy and is shared. Do not deploy while the five-minute average of `MemoryPercentage` on `asp-certdrill` is 85% or more.
 - The truth about a deploy is `https://plannedplates.scm.azurewebsites.net/api/deployments` (status 4 is success), then the site itself.
