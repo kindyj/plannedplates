@@ -104,6 +104,24 @@ function listedFoodSection(words, unit) {
   return found.section;
 }
 
+// The pantry foods named for butter. Their words are matched side by side, so
+// "apple, butter" stays two foods.
+const PANTRY_BUTTER = /(?:peanut|almond|apple|cocoa|cookie)[ -]butter|(?:baby )?butter[ -]beans?/;
+// The only other words such a name may hold and still be that food. What kind
+// it is may be said on either side; an amount or a container only in front,
+// because "peanut butter cups" is something else.
+const BUTTER_KINDS = "creamy crunchy chunky smooth natural organic raw pure salted unsalted large small".split(" ");
+const BUTTER_AMOUNTS = "a of jar jars can cans tsp teaspoon teaspoons tbsp tablespoon tablespoons cup cups oz ounce ounces lb lbs pound pounds g kg".split(" ");
+const WORDS_AFTER_BUTTER = new Set(BUTTER_KINDS);
+const WORDS_BEFORE_BUTTER = new Set([...BUTTER_KINDS, ...BUTTER_AMOUNTS]);
+
+function isPantryButter(name) {
+  const match = PANTRY_BUTTER.exec(name);
+  if (!match) return false;
+  const only = (text, allowed) => (text.match(/[a-z]+/g) ?? []).every((word) => allowed.has(word));
+  return only(name.slice(0, match.index), WORDS_BEFORE_BUTTER) && only(name.slice(match.index + match[0].length), WORDS_AFTER_BUTTER);
+}
+
 // Fennel is a vegetable, but its seeds and ground form are spices. A name with
 // one of these words in it is read as it was before fennel was a produce word.
 const SPICE_FORM_WORDS = new Set(["seed", "seeds", "ground", "pollen"]);
@@ -126,6 +144,7 @@ export function guessSection(name, unit = "") {
   if (words.some((w) => ["canned", "dried", "powder", "sauce", "soup", "paste", "broth", "stock", "oil"].includes(w))) {
     return "pantry";
   }
+  if (isPantryButter(name.toLowerCase())) return "pantry";
   // A canned or jarred line is shelved as it was before the listed foods.
   const listed = unit === "can" ? undefined : listedFoodSection(words, unit);
   if (listed) return listed;
