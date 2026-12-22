@@ -9,7 +9,7 @@ import { transaction } from "./db.js";
 import { buildGroceryList, displayLabel, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, SECTIONS } from "./ingredients.js";
 import { buildOrders, factKey, mergeLines } from "./batches.js";
 import { AiError, SLOTS } from "./suggest.js";
-import { createThrottle } from "./throttle.js";
+import { addressKey, createThrottle } from "./throttle.js";
 
 // The same for everyone, with no environment setting.
 export const LIMITS = {
@@ -260,7 +260,8 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // proxy names the visitor in a header (Cloudflare: CF-Connecting-IP). The
   // header is only as good as the host's rule that nothing but that proxy can
   // reach the server: anyone who can connect directly can write what they like.
-  const visitorOf = (req) => (visitorHeader && req.get(visitorHeader)) || req.socket.remoteAddress;
+  // The address is counted under addressKey: an IPv6 visitor by its /64.
+  const visitorOf = (req) => addressKey((visitorHeader && req.get(visitorHeader)) || req.socket.remoteAddress);
 
   function limitAddress(req) {
     if (!authByAddress.take(visitorOf(req))) throw new HttpError(429, "Too many attempts. Try again in 15 minutes.");

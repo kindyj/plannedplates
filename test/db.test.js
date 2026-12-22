@@ -271,3 +271,15 @@ test("a table with a generated column stops the start and leaves the file byte f
   direct.close();
   assert.ok(readFileSync(path).equals(bytes), "after the rebuild alone");
 });
+
+test("the journal mode is read in any letter case, and an unknown one stops the start", () => {
+  const mode = (db) => db.prepare("PRAGMA journal_mode").get().journal_mode;
+  assert.equal(mode(track(openDb(newPath()))), "wal", "WAL when none is given");
+  assert.equal(mode(track(openDb(newPath(), "DELETE"))), "delete");
+  assert.equal(mode(track(openDb(newPath(), "delete"))), "delete");
+  assert.equal(mode(track(openDb(newPath(), "Truncate"))), "truncate");
+  assert.equal(mode(track(openDb(newPath(), "wal"))), "wal");
+  assert.throws(() => track(openDb(newPath(), "wall")), /^Error: Unknown journal mode: wall$/);
+  assert.throws(() => track(openDb(newPath(), "delete;")), /^Error: Unknown journal mode: delete;$/);
+  assert.throws(() => track(openDb(newPath(), "")), /^Error: Unknown journal mode: $/);
+});
