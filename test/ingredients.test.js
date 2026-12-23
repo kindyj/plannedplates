@@ -456,3 +456,46 @@ test("a name that holds a pantry butter and is something else stays where it was
   assert.equal(guessSection("butter beansprouts"), "dairy");
   assert.equal(guessSection("frozen butter beans"), "frozen");
 });
+
+test("lemongrass by the stalk is produce", () => {
+  assert.equal(guessSection("lemongrass stalks"), "produce");
+  assert.equal(guessSection("lemongrass stalk"), "produce");
+  assert.equal(guessSection("2 stalks lemongrass"), "produce");
+  assert.equal(guessSection("1 stalk lemongrass"), "produce");
+  assert.equal(guessSection("stalks of fresh lemongrass"), "produce");
+  assert.equal(guessSection("Lemongrass Stalks, chopped"), "produce");
+  assert.equal(parseIngredients("2 stalks lemongrass")[0].section, "produce");
+  assert.equal(parseIngredients("2 lemongrass stalks")[0].section, "produce");
+});
+
+test("the spelling brussel sprouts is produce", () => {
+  assert.equal(guessSection("brussel sprouts"), "produce");
+  assert.equal(guessSection("brussel sprout"), "produce");
+  assert.equal(guessSection("Brussel Sprouts"), "produce");
+  assert.equal(guessSection("fresh brussel sprouts"), "produce");
+  assert.equal(parseIngredients("1 lb brussel sprouts")[0].section, "produce");
+});
+
+test("a stalk leaves lemongrass the same food and no other listed food", () => {
+  const pantry = [
+    "cod stalks", "salami stalk", "feta stalks", "naan stalk", "grape stalks", "dill stalks", "mint stalk", "swiss chard stalks",
+    "asparagus stalks", "brussels sprout stalks", "brussel sprout stalk", "stalk", "stalks",
+  ];
+  for (const name of pantry) {
+    assert.equal(guessSection(name), "pantry", name);
+  }
+  assert.equal(guessSection("celery stalks"), "produce");
+});
+
+test("a name with lemongrass stalks or brussel sprouts that is something else stays where it was", () => {
+  for (const name of ["lemongrass stalk tea", "lemongrass stalk paste", "lemongrasses stalks", "brussel", "sprouts", "brussel sprout chips", "alfalfa sprouts"]) {
+    assert.equal(guessSection(name), "pantry", name);
+  }
+  for (const line of ["1 tsp lemongrass stalks", "1 tbsp lemongrass stalk", "1 pinch lemongrass stalks", "1 can lemongrass stalks", "1 jar lemongrass stalks", "1 can brussel sprouts", "1 jar brussel sprouts"]) {
+    assert.equal(parseIngredients(line)[0].section, "pantry", line);
+  }
+  assert.equal(guessSection("chicken with lemongrass stalks"), "meat");
+  assert.equal(guessSection("frozen brussel sprouts"), "frozen");
+  assert.equal(guessSection("sprouted bread"), "bakery");
+  assert.equal(guessSection("bean sprouts"), "produce");
+});
