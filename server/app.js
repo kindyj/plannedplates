@@ -6,7 +6,7 @@ import { z } from "zod";
 import { bearerToken, hashPassword, hashToken, newToken, SESSION_DAYS, verifyPassword } from "./auth.js";
 import { addDays, daysBetween, isDate, weekDates, weekdayName, weekStartOf } from "./dates.js";
 import { transaction } from "./db.js";
-import { buildGroceryList, displayLabel, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, SECTIONS } from "./ingredients.js";
+import { buildGroceryList, displayLabel, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, rowsToBuy, SECTIONS } from "./ingredients.js";
 import { buildOrders, factKey, mergeLines } from "./batches.js";
 import { AiError, SLOTS } from "./suggest.js";
 import { addressKey, createThrottle } from "./throttle.js";
@@ -34,9 +34,11 @@ export const LIMITS = {
   invitationsPerDay: 5,
   // The most meals one suggestion call returns, and one accept saves.
   ideasPerCall: 7,
-  // The saved recipes one suggestion call is told about, and the most text
-  // their titles and ingredients may come to.
+  // The saved recipes one suggestion call is told about, how many of the best
+  // matches are read to find them, and the most text their titles and
+  // ingredients may come to.
   savedRecipesPerCall: 10,
+  savedRecipesRead: 30,
   savedRecipeChars: 6000,
   // How many ingredient rows of a household's newest recipes are searched for
   // what is on hand.
@@ -693,28 +695,37 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // it is planned like any other, and its recipe's ingredients are listed.
   api.post("/plan/accept", (req, res) => {
     const place = { date, slot: z.enum(SLOTS) };
+    // One of the household's recipes, with the names of its ingredients that
+    // are on hand and each one's place in the recipe as it was suggested.
+    const Kept = z.object({
+      ...place,
+      recipe_id: z.number().int().positive(),
+      have: z.array(z.string().max(120)).max(LIMITS.ingredientsPerRecipe),
+      have_at: z.array(z.number().int().min(0)).max(LIMITS.ingredientsPerRecipe).optional(),
+    });
+    const Fresh = z.object({
+      ...place,
+      title: text(120).min(1),
+      servings: z.number().int().min(1).max(100).nullable().default(null),
+      ingredients: z.array(Ingredient.extend({ on_hand: z.boolean().default(false) })).max(LIMITS.ingredientsPerRecipe),
+      steps: z.array(text(1000)).max(50),
+    });
+    // Either kind. A meal that is neither is refused by the field at fault in
+    // the kind it was sent as, which a plain union does not name.
+    const Meal = z.unknown().transform((meal, ctx) => {
+      const kept = Kept.safeParse(meal);
+      if (kept.success) return kept.data;
+      const fresh = Fresh.safeParse(meal);
+      if (fresh.success) return fresh.data;
+      for (const issue of (meal?.recipe_id != null ? kept : fresh).error.issues) ctx.addIssue({ ...issue });
+      return z.NEVER;
+    });
     const Accepted = z.object({
       week: date,
       // What the meals were suggested from.
       from: z.enum(["on_hand", "tastes"]).default("on_hand"),
       meals: z
-        .array(
-          z.union([
-            // One of the household's recipes, with the names of its ingredients that are on hand.
-            z.object({
-              ...place,
-              recipe_id: z.number().int().positive(),
-              have: z.array(z.string().max(120)).max(LIMITS.ingredientsPerRecipe),
-            }),
-            z.object({
-              ...place,
-              title: text(120).min(1),
-              servings: z.number().int().min(1).max(100).nullable().default(null),
-              ingredients: z.array(Ingredient.extend({ on_hand: z.boolean().default(false) })).max(LIMITS.ingredientsPerRecipe),
-              steps: z.array(text(1000)).max(50),
-            }),
-          ]),
-        )
+        .array(Meal)
         .min(1)
         .max(LIMITS.ideasPerCall),
     });
@@ -729,8 +740,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
         const kept = "recipe_id" in meal ? ownRecipe(req, meal.recipe_id) : null;
         if (!onHand) return { meal, kept, toBuy: [] };
         if (!kept) return { meal, kept, toBuy: meal.ingredients.filter((row) => !row.on_hand) };
-        const have = new Set(meal.have);
-        return { meal, kept, toBuy: ingredientsOf(kept.id).filter((row) => !have.has(row.name)) };
+        return { meal, kept, toBuy: rowsToBuy(ingredientsOf(kept.id), meal.have, meal.have_at) };
       });
       const buying = placed.reduce((n, one) => n + one.toBuy.length, 0);
       if (buying > 0) {
@@ -1258,22 +1268,33 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // names of a fixed number of ingredient rows, newest recipes first, so its
   // cost does not grow with the library. A recipe with no ingredients goes by
   // its title.
+  //
+  // One row more is read than is searched: it belongs to the first recipe that
+  // was not read whole, which is left out, because the share of it that is on
+  // hand is not known.
   function savedUsing(req, onHand) {
     const rows = db
       .prepare(
-        `SELECT r.id, coalesce(i.name, r.title) AS name
+        `SELECT r.id, r.title, i.name
          FROM recipes r LEFT JOIN recipe_ingredients i ON i.recipe_id = r.id
          WHERE r.household_id = ? ORDER BY r.id DESC LIMIT ?`,
       )
-      .all(req.household, LIMITS.ingredientsLookedBack);
-    const names = new Map();
-    for (const row of rows) names.set(row.id, [...(names.get(row.id) ?? []), row.name]);
-    const ids = recipesUsing(onHand, [...names].map(([id, list]) => ({ id, names: list }))).slice(0, LIMITS.savedRecipesPerCall);
-    const recipes = ids.map((id) => {
-      const { title, servings } = ownRecipe(req, id);
-      return { id, title, servings, ingredients: ingredientsOf(id) };
-    });
-    return recipesThatFit(recipes, LIMITS.savedRecipeChars);
+      .all(req.household, LIMITS.ingredientsLookedBack + 1);
+    const library = new Map();
+    for (const { id, title, name } of rows) {
+      if (!library.has(id)) library.set(id, { id, title, names: [] });
+      if (name != null) library.get(id).names.push(name);
+    }
+    if (rows.length > LIMITS.ingredientsLookedBack) library.delete(rows.at(-1).id);
+    const ids = recipesUsing(onHand, [...library.values()]).slice(0, LIMITS.savedRecipesRead);
+    // Read one at a time, so that none is read once enough of them fit.
+    function* ranked() {
+      for (const id of ids) {
+        const { title, servings } = ownRecipe(req, id);
+        yield { id, title, servings, ingredients: ingredientsOf(id) };
+      }
+    }
+    return recipesThatFit(ranked(), LIMITS.savedRecipeChars, LIMITS.savedRecipesPerCall);
   }
 
   // Suggestions as the person sees them, the household's own recipes first.
