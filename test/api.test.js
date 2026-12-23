@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1314,34 +1314,46 @@ test("a suggested meal is fitted to what a recipe may hold", () => {
   assert.deepEqual(out[0].steps, ["Cook."]);
 });
 
-test("the website serves its files, the app's page for a screen, and 404 for a file that is not there", async () => {
-  const webDir = mkdtempSync(join(tmpdir(), "plates-web-"));
-  writeFileSync(join(webDir, "index.html"), "<title>PlannedPlates</title>");
-  writeFileSync(join(webDir, "manifest.json"), JSON.stringify({ name: "PlannedPlates" }));
-  const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", webDir });
-  const site = await new Promise((resolve) => {
-    const s = app.listen(0, "127.0.0.1", () => resolve(s));
-  });
-  const get = (path) => fetch(`http://127.0.0.1:${site.address().port}${path}`);
-  try {
-    const manifest = await get("/manifest.json");
-    assert.equal(manifest.status, 200);
-    assert.match(manifest.headers.get("content-type"), /^application\/json/);
-    assert.equal((await manifest.json()).name, "PlannedPlates");
+// The folders above the build folder are the checkout's own, and one of them may
+// start with a dot (a git worktree, say). Dots count only inside the build folder.
+for (const [where, above] of [["", "."], [", from a checkout inside a dot-folder", ".checkouts"]]) {
+  test(`the website serves its files, the app's page for a screen, and 404 for a file that is not there${where}`, async () => {
+    const temp = mkdtempSync(join(tmpdir(), "plates-web-"));
+    const webDir = join(temp, above, "dist");
+    mkdirSync(join(webDir, ".well-known"), { recursive: true });
+    writeFileSync(join(webDir, "index.html"), "<title>PlannedPlates</title>");
+    writeFileSync(join(webDir, "manifest.json"), JSON.stringify({ name: "PlannedPlates" }));
+    writeFileSync(join(webDir, ".notes.txt"), "not for serving");
+    writeFileSync(join(webDir, ".well-known", "notes"), "not for serving");
+    const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", webDir });
+    const site = await new Promise((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const get = (path) => fetch(`http://127.0.0.1:${site.address().port}${path}`);
+    try {
+      const manifest = await get("/manifest.json");
+      assert.equal(manifest.status, 200);
+      assert.match(manifest.headers.get("content-type"), /^application\/json/);
+      assert.equal((await manifest.json()).name, "PlannedPlates");
 
-    for (const screen of ["/", "/recipe/12", "/verify?token=a.b"]) {
-      const page = await get(screen);
-      assert.equal(page.status, 200, screen);
-      assert.match(await page.text(), /<title>PlannedPlates/);
+      for (const screen of ["/", "/recipe/12", "/verify?token=a.b"]) {
+        const page = await get(screen);
+        assert.equal(page.status, 200, screen);
+        assert.match(await page.text(), /<title>PlannedPlates/);
+      }
+      for (const missing of ["/apple-touch-icon.png", "/sw.js", "/_expo/static/js/web/old-1234.js"]) {
+        assert.equal((await get(missing)).status, 404, missing);
+      }
+      // A dot-file in the build folder is not served: its path is answered as if
+      // the file were not there.
+      assert.equal((await get("/.notes.txt")).status, 404);
+      assert.match(await (await get("/.well-known/notes")).text(), /<title>PlannedPlates/);
+    } finally {
+      await new Promise((resolve) => site.close(resolve));
+      rmSync(temp, { recursive: true, force: true });
     }
-    for (const missing of ["/apple-touch-icon.png", "/sw.js", "/_expo/static/js/web/old-1234.js"]) {
-      assert.equal((await get(missing)).status, 404, missing);
-    }
-  } finally {
-    await new Promise((resolve) => site.close(resolve));
-    rmSync(webDir, { recursive: true, force: true });
-  }
-});
+  });
+}
 
 test("every response carries a Content-Security-Policy that allows only the site's own scripts and styles", async () => {
   const webDir = mkdtempSync(join(tmpdir(), "plates-web-"));
