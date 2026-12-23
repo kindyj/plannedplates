@@ -398,3 +398,61 @@ test("a name that holds raspberry or blackberry and is something else stays wher
     assert.equal(parseIngredients(line)[0].section, "pantry", line);
   }
 });
+
+test("peanut, almond, apple, cocoa and cookie butter and butter beans are pantry", () => {
+  for (const name of ["peanut butter", "almond butter", "apple butter", "cocoa butter", "cookie butter", "butter beans"]) {
+    assert.equal(guessSection(name), "pantry", name);
+  }
+});
+
+test("a pantry butter is read with an amount, a unit and a few plain words", () => {
+  const names = ["Peanut Butter", "peanut-butter", "butter bean", "peanut butter, creamy", "a jar of cookie butter", "baby butter beans"];
+  for (const name of names) {
+    assert.equal(guessSection(name), "pantry", name);
+  }
+  const plain = "creamy crunchy chunky smooth natural organic raw pure salted unsalted large small".split(" ");
+  for (const word of plain) {
+    assert.equal(guessSection(`${word} almond butter`), "pantry", word);
+  }
+  const lines = [
+    "1 jar peanut butter", "2 jars apple butter", "2 tbsp peanut butter", "1 tablespoon almond butter", "1 tsp cocoa butter",
+    "1/2 cup creamy peanut butter", "8 oz cocoa butter", "1 lb butter beans", "1 can butter beans", "2 cans large butter beans",
+    "1 (16 ounce) jar natural peanut butter",
+  ];
+  for (const line of lines) {
+    assert.equal(parseIngredients(line)[0].section, "pantry", line);
+  }
+  // Text with no leading number keeps its unit word in the name.
+  for (const unit of "tsp teaspoon teaspoons tbsp tablespoon tablespoons cup cups oz ounce ounces lb lbs pound pounds g kg can cans jar jars".split(" ")) {
+    assert.equal(guessSection(`${unit} peanut butter`), "pantry", unit);
+  }
+});
+
+test("butter itself stays dairy, and butter lettuce and butternut squash stay produce", () => {
+  assert.equal(guessSection("butter"), "dairy");
+  assert.equal(guessSection("unsalted butter"), "dairy");
+  assert.equal(guessSection("salted butter"), "dairy");
+  assert.equal(guessSection("butter lettuce"), "produce");
+  assert.equal(guessSection("butternut squash"), "produce");
+});
+
+test("a name that holds a pantry butter and is something else stays where it was", () => {
+  const dairy = [
+    "peanut butter cups", "peanut butter cup", "almond butter jar cake", "peanut butter cookies", "peanut butter ice cream", "almond butter granola",
+    "butter bean stew", "cashew butter", "sunflower butter", "shea butter", "body butter", "garlic butter", "apple cider butter",
+    "chocolate peanut butter", "honey almond butter", "salted caramel cookie butter", "baby cocoa butter",
+    // Two foods on one line.
+    "apple, butter", "apple and butter", "apple & butter", "apple/butter", "apple - butter", "butter, beans", "almonds butter",
+    "peanut butter and butter",
+  ];
+  for (const name of dairy) {
+    assert.equal(guessSection(name), "dairy", name);
+  }
+  assert.equal(guessSection("apple butter, apple"), "produce");
+  assert.equal(guessSection("apple butter pork chops"), "meat");
+  assert.equal(guessSection("chicken with peanut butter"), "meat");
+  assert.equal(guessSection("pineapple butter"), "dairy");
+  assert.equal(guessSection("peanut butterscotch"), "pantry");
+  assert.equal(guessSection("butter beansprouts"), "dairy");
+  assert.equal(guessSection("frozen butter beans"), "frozen");
+});
