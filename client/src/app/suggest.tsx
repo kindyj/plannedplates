@@ -59,12 +59,14 @@ export default function SuggestScreen() {
     const { ideas, days } = shortlist;
     const fromTastes = shortlist.from === 'tastes';
     const place = (index: number, change: Partial<Place>) => setPlaces(places.map((p, i) => (i === index ? { ...p, ...change } : p)));
-    // A recipe the household already keeps is placed by its id, with what is on hand for it.
+    // A recipe the household already keeps is placed by its id, with the names of
+    // its ingredients on hand and the place of each in the recipe.
     const placed = ideas.flatMap((idea, i): object[] => {
       const { date, slot } = places[i] ?? {};
       if (!date) return [];
       if (idea.recipe_id == null) return [{ ...idea, date, slot }];
-      return [{ date, slot, recipe_id: idea.recipe_id, have: idea.ingredients.filter((row) => row.on_hand).map((row) => row.name) }];
+      const have = idea.ingredients.flatMap((row, at) => (row.on_hand ? [{ name: row.name, at }] : []));
+      return [{ date, slot, recipe_id: idea.recipe_id, have: have.map((row) => row.name), have_at: have.map((row) => row.at) }];
     });
 
     const accept = async () => {

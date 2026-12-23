@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 import { createApp, LIMITS, TITLES_SQL } from "../server/app.js";
 import { buildOrders } from "../server/batches.js";
-import { recipesThatFit, recipesUsing, savedRecipeText } from "../server/ingredients.js";
+import { recipesThatFit, recipesUsing, rowsToBuy, savedRecipeText } from "../server/ingredients.js";
 import Anthropic from "@anthropic-ai/sdk";
 import { AiError, createPricer, createSuggester, tidy, tidyPrices } from "../server/suggest.js";
 import { addressKey, createThrottle } from "../server/throttle.js";
@@ -632,6 +632,68 @@ test("a saved recipe that uses what is on hand is suggested as it was saved, and
   }
 });
 
+test("a recipe named twice in an answer is suggested as it was named first", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  await call("POST", "/recipes", { token, body: { title: "Dal", ingredients_text: "1 cup lentils\n1 onion" } });
+  suggestAnswer = () => [[2], [1]].map((missing) => ({ saved: 1, missing, title: "x", servings: 1, ingredients: [], steps: [] }));
+  try {
+    const { ideas } = (await call("POST", "/weeks/2026-12-07/suggest", { token, body: { on_hand: "lentils" } })).body;
+    assert.deepEqual(ideas.map((idea) => idea.ingredients.map((row) => [row.name, row.on_hand])), [[["lentils", true], ["onion", false]]]);
+  } finally {
+    suggestAnswer = null;
+  }
+});
+
+test("a placed recipe with two ingredients of one name lists the one that is missing, with its own amount", async () => {
+  const { token } = await signUp();
+  const save = async (ingredients_text, id) =>
+    (await call(id ? "PUT" : "POST", id ? `/recipes/${id}` : "/recipes", { token, body: { title: "Sweet lentils", ingredients_text } })).body.recipe;
+  const listedAfter = async (meal, date) => {
+    const placed = await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [{ ...meal, date, slot: "dinner" }] } });
+    assert.equal(placed.status, 201);
+    const { extras } = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body;
+    await call("DELETE", `/plan/${placed.body.entries[0].id}`, { token });
+    return extras.map((e) => e.name);
+  };
+  const { id: recipe_id } = await save("1 cup lentils\n1 cup sugar\n2 tbsp sugar\n1 onion");
+  assert.deepEqual(await listedAfter({ recipe_id, have: ["lentils", "sugar"], have_at: [0, 2] }, "2026-12-08"), ["1 cup sugar", "1 onion"]);
+  assert.deepEqual(await listedAfter({ recipe_id, have: ["lentils", "sugar"], have_at: [0, 1] }, "2026-12-08"), ["2 tbsp sugar", "1 onion"]);
+  assert.deepEqual(await listedAfter({ recipe_id, have: ["lentils", "sugar", "sugar"], have_at: [0, 1, 2] }, "2026-12-08"), ["1 onion"]);
+  // Without places, each name still accounts for one ingredient.
+  assert.deepEqual(await listedAfter({ recipe_id, have: ["lentils", "sugar"] }, "2026-12-08"), ["2 tbsp sugar", "1 onion"]);
+
+  // Edited since it was suggested: a name is matched where it is now, and a place that now holds another name is not.
+  await save("1 cup rice\n1 cup lentils\n1 onion", recipe_id);
+  assert.deepEqual(await listedAfter({ recipe_id, have: ["lentils"], have_at: [0] }, "2026-12-08"), ["1 cup rice", "1 onion"]);
+});
+
+test("a name whose place has changed does not take the row another name was seen at", () => {
+  const rows = [{ name: "onion", quantity: 1 }, { name: "sugar", quantity: 2 }, { name: "sugar", quantity: 3 }];
+  assert.deepEqual(rowsToBuy(rows, ["sugar", "sugar"], [0, 1]), [rows[0]]);
+  assert.deepEqual(rowsToBuy(rows, ["sugar"], [9]), [rows[0], rows[2]]);
+  assert.deepEqual(rowsToBuy(rows, ["salt"], [1]), rows);
+});
+
+test("a meal that cannot be placed is refused by the name of the field at fault", async () => {
+  const { token } = await signUp();
+  const { recipe } = (await call("POST", "/recipes", { token, body: { title: "Dal", ingredients_text: "1 cup lentils" } })).body;
+  const refusal = async (meal) => {
+    const { status, body } = await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [{ date: "2026-12-09", slot: "dinner", ...meal }] } });
+    assert.equal(status, 400);
+    return body.error;
+  };
+  const fresh = { recipe_id: null, title: "Soup", servings: 2, ingredients: [{ quantity: 1, unit: "", name: "leek" }], steps: [] };
+  assert.match(await refusal({ ...fresh, title: "" }), /^meals\.0\.title /);
+  assert.match(await refusal({ ...fresh, ingredients: [{ quantity: 1, unit: "", name: "" }] }), /^meals\.0\.ingredients\.0\.name /);
+  assert.match(await refusal({ ...fresh, slot: "brunch" }), /^meals\.0\.slot /);
+  assert.match(await refusal({ recipe_id: recipe.id }), /^meals\.0\.have /);
+  assert.match(await refusal({ recipe_id: recipe.id, have: ["lentils", 7] }), /^meals\.0\.have\.1 /);
+  assert.match(await refusal({ recipe_id: "dal", have: [] }), /^meals\.0\.recipe_id /);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07", { token })).body.entries, []);
+});
+
 test("dinner ideas start from the tastes typed, one for each dinner not yet planned from today, and need a confirmed email", async () => {
   const person = await signUp();
   const { token } = person;
@@ -968,6 +1030,113 @@ test("only a household's newest recipes are searched for what is on hand", async
   assert.deepEqual(suggestCalls.at(-1).saved.map((r) => r.title), ["Newest"]);
 });
 
+test("a recipe that is not read whole within the search limit is left out, and one that just fits is not", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  const save = (title, lines) => call("POST", "/recipes", { token, body: { title, ingredients_text: lines.join("\n") } });
+  const things = (count) => Array.from({ length: count }, (_, n) => `thing ${n}`);
+  const sent = async () => {
+    assert.equal((await call("POST", "/weeks/2026-12-07/suggest", { token, body: { on_hand: "quinoa" } })).status, 200);
+    return suggestCalls.at(-1).saved.map((r) => r.title);
+  };
+  // Every ingredient of the oldest recipe names the food on hand, so any part of it would match in full.
+  await save("Oldest", Array.from({ length: LIMITS.ingredientsPerRecipe }, (_, n) => `quinoa ${n}`));
+  for (let n = 1; n < LIMITS.ingredientsLookedBack / LIMITS.ingredientsPerRecipe; n++) await save(`Filler ${n}`, things(LIMITS.ingredientsPerRecipe));
+  const oldest = (await call("GET", "/recipes", { token })).body.recipes.find((r) => r.title === "Oldest").id;
+  const edit = (lines) => call("PUT", `/recipes/${oldest}`, { token, body: { title: "Oldest", ingredients_text: lines.join("\n") } });
+  assert.deepEqual(await sent(), ["Oldest"], "the last row searched is the last of the oldest recipe");
+  await save("One more", ["1 egg"]);
+  assert.deepEqual(await sent(), [], "one row of the oldest recipe is past the limit");
+  await edit(["1 cup quinoa", ...things(LIMITS.ingredientsPerRecipe - 2)]);
+  assert.deepEqual(await sent(), ["Oldest"], "it is read whole again");
+});
+
+test("recipes that are too long to send make way for the next best matches, up to a fixed number read", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  const save = (title, lines) => call("POST", "/recipes", { token, body: { title, ingredients_text: lines.join("\n") } });
+  const sent = async () => {
+    assert.equal((await call("POST", "/weeks/2026-12-07/suggest", { token, body: { on_hand: "quinoa" } })).status, 200);
+    return suggestCalls.at(-1).saved.map((r) => r.title);
+  };
+  assert.ok(LIMITS.savedRecipesRead > LIMITS.savedRecipesPerCall);
+  const short = Array.from({ length: LIMITS.savedRecipesPerCall + 1 }, (_, n) => `Short ${n}`);
+  for (const title of short) await save(title, ["quinoa", "1 egg"]);
+  // Every ingredient is on hand, so these rank first; each is longer than all the text one call may hold.
+  const long = Array.from({ length: Math.ceil(LIMITS.savedRecipeChars / 100) }, (_, n) => `quinoa ${"x".repeat(100)} ${n}`);
+  const longest = LIMITS.savedRecipesRead - LIMITS.savedRecipesPerCall;
+  for (let n = 0; n < longest; n++) await save(`Long ${n}`, long);
+  const newestShort = short.toReversed();
+  assert.deepEqual(await sent(), newestShort.slice(0, LIMITS.savedRecipesPerCall), "as many as one call is told about, and no more");
+  await save("Long, one more", long);
+  assert.deepEqual(await sent(), newestShort.slice(0, LIMITS.savedRecipesPerCall - 1), "the last one is past the number read");
+});
+
+test("a recipe with only a title comes after every recipe matched by its ingredients", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  await call("POST", "/recipes", { token, body: { title: "Roast", ingredients_text: "1 lb chicken\n1 cup rice\n1 carrot\n1 lemon" } });
+  await call("POST", "/recipes", { token, body: { title: "Big stew", ingredients_text: "1 lb chicken\n1 turnip\n1 leek\n1 parsnip\n1 cup barley" } });
+  for (let n = 0; n < LIMITS.savedRecipesPerCall; n++) await call("POST", "/recipes", { token, body: { title: `Chicken ${"ABCDEFGHIJKLMN"[n]}` } });
+  assert.equal((await call("POST", "/weeks/2026-12-07/suggest", { token, body: { on_hand: "chicken, rice, carrots" } })).status, 200);
+  const titles = suggestCalls.at(-1).saved.map((r) => r.title);
+  assert.deepEqual(titles.slice(0, 3), ["Roast", "Big stew", "Chicken J"], "even one with a small share on hand");
+  assert.equal(titles.length, LIMITS.savedRecipesPerCall, "a title still finds a recipe");
+});
+
+test("a staple is told by its whole name, however it is written, and a spice named for pepper is not the vegetable", () => {
+  // Beside rice, a staple leaves the recipe all on hand; counted as food it would be half on hand and rank below the one that is two thirds.
+  for (const staple of [
+    "salt to taste",
+    "salt and pepper to taste",
+    "extra-virgin olive oil",
+    "extra virgin olive oil",
+    "kosher salt, to taste",
+    "olive oil, divided",
+    "freshly ground black pepper",
+    "freshly cracked black pepper",
+    "coarse salt",
+  ]) {
+    const recipes = [{ id: 1, names: ["rice", "eggs", "peas"] }, { id: 2, names: ["rice", staple] }];
+    assert.deepEqual(recipesUsing("rice, eggs", recipes), [2, 1], staple);
+    assert.deepEqual(recipesUsing("bell peppers, olives, extra-firm tofu", [{ id: 1, names: [staple] }]), [], `${staple} is not found`);
+  }
+  for (const spice of ["crushed red pepper", "red pepper flakes", "crushed red pepper flakes", "cayenne pepper", "ground cayenne pepper"]) {
+    const found = (onHand, name) => recipesUsing(onHand, [{ id: 1, names: [name] }]).length === 1;
+    assert.equal(found("bell peppers", spice), false, `bell peppers do not find ${spice}`);
+    assert.equal(found(spice, "red bell peppers"), false, `${spice} does not find bell peppers`);
+    assert.equal(found("corn flakes", spice), false, `corn flakes do not find ${spice}`);
+    assert.equal(found(spice, spice), true, `${spice} finds itself`);
+    // It is a food to have or to buy, not a staple.
+    assert.deepEqual(recipesUsing("rice", [{ id: 1, names: ["rice", spice] }, { id: 2, names: ["rice"] }]), [2, 1], spice);
+  }
+  assert.deepEqual(recipesUsing("red pepper flakes", [{ id: 1, names: ["crushed red pepper"] }]), [1], "one spice by either name");
+  // Food named with the same words is still food.
+  for (const name of ["1 red pepper", "red bell pepper, divided", "green peppers"]) assert.deepEqual(recipesUsing("bell peppers", [{ id: 1, names: [name] }]), [1], name);
+  assert.deepEqual(recipesUsing("olives", [{ id: 1, names: ["green olives"] }]), [1]);
+});
+
+test("food typed after \"no\" or \"without\" is not on hand", () => {
+  const recipes = [
+    { id: 1, names: ["peanuts"] },
+    { id: 2, names: ["chicken"] },
+    { id: 3, names: ["shrimp"] },
+    { id: 4, names: ["lasagna noodles"] },
+    { id: 5, names: ["nori"] },
+  ];
+  const using = (onHand) => recipesUsing(onHand, recipes);
+  assert.deepEqual(using("no peanuts"), []);
+  assert.deepEqual(using("chicken, No peanuts or shrimp"), [2], "all that follows it in the item");
+  assert.deepEqual(using("chicken without any peanuts\nshrimp"), [2, 3], "what is before it, and the next item, are on hand");
+  assert.deepEqual(using("no peanuts; chicken"), [2]);
+  assert.deepEqual(using("We have no peanuts. Chicken and shrimp"), [2, 3], "it ends with the sentence");
+  assert.deepEqual(using("noodles (no peanuts) and chicken"), [2, 4], "or the bracket");
+  assert.deepEqual(using("no-boil noodles, nori"), [4, 5], "only the word itself");
+});
+
 test("saved recipes are matched to what is on hand by the food they name", () => {
   const recipes = [
     { id: 1, names: ["bread", "butter"] },
@@ -997,6 +1166,10 @@ test("saved recipes are sent numbered, and only as many as fit", () => {
   assert.equal(savedRecipeText(bare, 1), "Recipe 1: Frozen pizza\n(no ingredients listed)");
   const room = savedRecipeText(short, 3).length + savedRecipeText(bare, 3).length;
   assert.deepEqual(recipesThatFit([short, long, bare], room), [short, bare], "one that does not fit is passed over");
+  assert.deepEqual(recipesThatFit([short, long, bare], 1000, 2), [short, long], "no more than are asked for");
+  const rest = [short, long, bare].values();
+  recipesThatFit(rest, 1000, 2);
+  assert.equal(rest.next().value, bare, "none is taken after the last one asked for");
 });
 
 test("deleting an account needs the password and takes the household's data with it", async () => {

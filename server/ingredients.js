@@ -212,10 +212,19 @@ const NOT_A_FOOD = new Set(
     ),
   ].map(singular),
 );
-// What every kitchen is taken to have, and the words that only say which kind:
+// What every kitchen is taken to have, and the words that only say which kind
+// or how it is used:
 // "olive oil" and "black pepper" are staples, "bell pepper" and "olives" are food.
 const STAPLES = new Set(["salt", "pepper", "oil", "water"]);
-const STAPLE_KINDS = new Set(["kosher", "sea", "table", "black", "white", "olive", "vegetable", "canola", "cooking"]);
+const STAPLE_KINDS = new Set(
+  "kosher sea table black white olive vegetable canola cooking extra virgin coarse coarsely freshly cracked divided taste".split(" "),
+);
+// Spices named for pepper that are neither the staple nor the vegetable, each
+// read as one word of its own. "red pepper" alone is the vegetable.
+const PEPPER_SPICES = [
+  [/\bcayenne pepper\b/g, "cayenne"],
+  [/\b(?:crushed )?(?:red )?pepper flakes?\b|\bcrushed red pepper\b/g, "pepperflakes"],
+];
 // A color tells two foods apart but does not name one: "black beans" should
 // not find "black olives".
 const COLORS = new Set(["black", "white", "red", "green", "yellow"]);
@@ -223,25 +232,34 @@ const COLORS = new Set(["black", "white", "red", "green", "yellow"]);
 // The words of one item that name its food. None for a staple, which is
 // told by the word as written: "pepper" is the spice, "peppers" are food.
 function foodWords(item) {
-  const words = (item.toLowerCase().match(/\p{L}{3,}/gu) ?? []).filter((word) => !NOT_A_FOOD.has(singular(word)));
+  const name = PEPPER_SPICES.reduce((text, [spice, word]) => text.replace(spice, word), item.toLowerCase());
+  const words = (name.match(/\p{L}{3,}/gu) ?? []).filter((word) => !NOT_A_FOOD.has(singular(word)));
   const staple = words.some((word) => STAPLES.has(word)) && words.every((word) => STAPLES.has(word) || STAPLE_KINDS.has(word));
   return staple ? [] : words.map(singular).filter((word) => !COLORS.has(word));
 }
+
+// "no peanuts" and "without peanuts" say what is not there, up to the end of
+// the item, sentence or bracket. "no-boil noodles" are noodles.
+const NOT_THERE = /(?<![\p{L}-])(?:no|without)\s(?:[^.!?)]|[.!?](?=\S))*/giu;
 
 // The ids of the recipes that use something the person listed as on hand,
 // those with the largest share of their food on hand first. Each recipe is its
 // `id` and the `names` of its ingredients, matched by the words of the names,
 // so "chicken" finds "chicken thighs". Staples count neither for nor against.
+// A recipe with no ingredients is matched by its `title`, which does not say
+// how much of it is on hand, so it comes after every recipe matched by its
+// ingredients.
 export function recipesUsing(onHand, recipes) {
-  const have = new Set(onHand.split(/[\n,;]+/).flatMap(foodWords));
+  const have = new Set(onHand.split(/[\n,;]+/).flatMap((item) => foodWords(item.replace(NOT_THERE, " "))));
   return recipes
     .map((recipe) => {
-      const foods = recipe.names.map(foodWords).filter((words) => words.length > 0);
+      const byTitle = recipe.names.length === 0;
+      const foods = (byTitle ? [recipe.title] : recipe.names).map(foodWords).filter((words) => words.length > 0);
       const used = foods.filter((words) => words.some((word) => have.has(word))).length;
-      return { id: recipe.id, used, share: used / foods.length };
+      return { id: recipe.id, byTitle, used, share: used / foods.length };
     })
     .filter((match) => match.used > 0)
-    .sort((a, b) => b.share - a.share || b.used - a.used)
+    .sort((a, b) => a.byTitle - b.byTitle || b.share - a.share || b.used - a.used)
     .map((match) => match.id);
 }
 
@@ -251,18 +269,35 @@ export function savedRecipeText(recipe, number) {
   return [`Recipe ${number}: ${recipe.title}`, ...(rows.length > 0 ? rows : ["(no ingredients listed)"])].join("\n");
 }
 
-// The recipes, in the order given, whose text together fits in `room`
-// characters. One too long to fit is passed over.
-export function recipesThatFit(recipes, room) {
+// The first `most` recipes, in the order given, whose text together fits in
+// `room` characters. One too long to fit is passed over, and none is taken
+// from `recipes` once there are enough.
+export function recipesThatFit(recipes, room, most = Infinity) {
   const chosen = [];
   let left = room;
   for (const recipe of recipes) {
-    const size = savedRecipeText(recipe, recipes.length).length;
+    const size = savedRecipeText(recipe, chosen.length + 1).length;
     if (size > left) continue;
     left -= size;
     chosen.push(recipe);
+    if (chosen.length >= most) break;
   }
   return chosen;
+}
+
+// The rows of a recipe that are still to be bought. `have` is the names of the
+// ingredients on hand and `haveAt` the place in the recipe each was seen at.
+// Each name accounts for one row: the one at its place, or, when that row now
+// has another name or no place was given, the first row of that name that is
+// left.
+export function rowsToBuy(rows, have, haveAt = []) {
+  const left = new Set(rows.keys());
+  const moved = have.filter((name, i) => !(rows[haveAt[i]]?.name === name && left.delete(haveAt[i])));
+  for (const name of moved) {
+    const at = [...left].find((i) => rows[i].name === name);
+    if (at !== undefined) left.delete(at);
+  }
+  return [...left].map((i) => rows[i]);
 }
 
 // Combines the ingredients of every planned recipe into one list. Lines with
