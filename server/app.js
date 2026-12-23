@@ -1675,7 +1675,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       // A file that is not there is missing, not a screen of the app.
       if (/\.[a-z0-9]{2,5}$/i.test(req.path)) return res.status(404).type("text").send("Not found.");
       res.set("Cache-Control", "no-cache");
-      res.sendFile(join(webDir, "index.html"));
+      res.sendFile("index.html", { root: webDir });
     });
   }
 
