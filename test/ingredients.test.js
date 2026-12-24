@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildGroceryList, displayLabel, groceryKey, guessSection, ingredientLabel, parseIngredientLine, parseIngredients } from "../server/ingredients.js";
+import { buildGroceryList, displayLabel, groceryKey, guessSection, ingredientLabel, parseIngredientLine, parseIngredients, recipesUsing } from "../server/ingredients.js";
 import { pluralUnit } from "../client/src/lib/plural.mjs";
 
 test("reads a quantity, a unit and a name from a typed line", () => {
@@ -558,4 +558,29 @@ test("a name with one of these vegetables that is something else stays where it 
   assert.equal(parseIngredients("1 tbsp asparagus")[0].section, "produce");
   assert.equal(guessSection("chicken with rhubarb"), "meat");
   assert.equal(guessSection("frozen rhubarb"), "frozen");
+});
+
+const found = (onHand, name) => recipesUsing(onHand, [{ id: 1, names: [name] }]).length > 0;
+
+test("a no is only read at the start of a word", () => {
+  assert.equal(found("jalapeno peppers", "peppers"), true);
+});
+
+test("coarsely ground black pepper is the staple", () => {
+  assert.equal(found("bell peppers", "coarsely ground black pepper"), false);
+});
+
+test("a full stop inside a number does not end what a no covers", () => {
+  assert.equal(found("no 1.5 oz cans of beans", "beans"), false);
+  assert.equal(found("no milk. beans", "beans"), true);
+});
+
+test("crushed red-pepper and ground red pepper are spices, not the vegetable", () => {
+  for (const spice of ["crushed red-pepper", "ground red pepper", "1 tsp ground red-pepper"]) {
+    assert.equal(found("bell peppers", spice), false, spice);
+    assert.equal(found("red pepper flakes", spice), true, spice);
+  }
+  for (const name of ["red pepper", "roasted red peppers", "ground red peppers"]) assert.equal(found("bell peppers", name), true, name);
+  assert.equal(found("ground beef", "ground beef"), true);
+  assert.equal(found("beef", "1 lb ground beef"), true);
 });

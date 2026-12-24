@@ -707,6 +707,20 @@ test("a placed recipe with two ingredients of one name lists the one that is mis
   assert.deepEqual(await listedAfter({ recipe_id, have: ["lentils"], have_at: [0] }, "2026-12-08"), ["1 cup rice", "1 onion"]);
 });
 
+test("a place in a kept recipe is zero or more, and no more places are taken than a recipe has ingredients", async () => {
+  const { token } = await signUp();
+  const { id: recipe_id } = (await call("POST", "/recipes", { token, body: { title: "Lentils", ingredients_text: "1 cup lentils" } })).body.recipe;
+  const place = (have_at) =>
+    call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [{ recipe_id, have: [], have_at, date: "2026-12-08", slot: "dinner" }] } });
+  const places = (length) => Array.from({ length }, (_, i) => i);
+  for (const have_at of [[-1], places(LIMITS.ingredientsPerRecipe + 1)]) {
+    const refused = await place(have_at);
+    assert.equal(refused.status, 400);
+    assert.match(refused.body.error, /have_at/);
+  }
+  assert.equal((await place(places(LIMITS.ingredientsPerRecipe))).status, 201);
+});
+
 test("a name whose place has changed does not take the row another name was seen at", () => {
   const rows = [{ name: "onion", quantity: 1 }, { name: "sugar", quantity: 2 }, { name: "sugar", quantity: 3 }];
   assert.deepEqual(rowsToBuy(rows, ["sugar", "sugar"], [0, 1]), [rows[0]]);
