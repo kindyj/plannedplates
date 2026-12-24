@@ -3132,6 +3132,78 @@ test("a failure to record a cut-short call's token use does not replace its answ
   assert.ok(logged.some((line) => /usage not recorded/.test(line) && /usage write refused/.test(line)), "the write failure is logged");
 });
 
+// Runs one request and returns its answer, what it logged as errors, and the
+// call rows it added. With `refuseUsage`, the database refuses the write of the
+// token counts.
+async function watchUsage(request, { refuseUsage = false } = {}) {
+  const last = db.prepare("SELECT coalesce(max(id), 0) AS id FROM ai_calls").get().id;
+  if (refuseUsage) db.exec("CREATE TRIGGER no_usage_writes BEFORE UPDATE ON ai_calls BEGIN SELECT RAISE(ABORT, 'usage write refused'); END");
+  const logged = [];
+  const error = console.error;
+  console.error = (...args) => void logged.push(args.join(" "));
+  try {
+    const answer = await request();
+    const calls = db
+      .prepare("SELECT input_tokens, output_tokens FROM ai_calls WHERE id > ? ORDER BY id")
+      .all(last)
+      .map((row) => ({ ...row }));
+    return { answer, logged, calls };
+  } finally {
+    console.error = error;
+    if (refuseUsage) db.exec("DROP TRIGGER no_usage_writes");
+  }
+}
+
+// The same suggestion request with the token counts written and then refused.
+async function answersWithoutUsage(path, body) {
+  const person = await signUp();
+  await verify(person);
+  const ask = () => call("POST", path, { token: person.token, body });
+
+  const written = await watchUsage(ask);
+  assert.equal(written.answer.status, 200);
+  assert.ok(written.answer.body.ideas.length > 0);
+  assert.deepEqual(written.calls, [{ input_tokens: 10, output_tokens: 20 }]);
+  assert.deepEqual(written.logged, []);
+
+  const refused = await watchUsage(ask, { refuseUsage: true });
+  assert.deepEqual(refused.answer, written.answer);
+  assert.deepEqual(refused.calls, [{ input_tokens: 0, output_tokens: 0 }], "the call is still counted");
+  assert.ok(refused.logged.some((line) => /usage not recorded/.test(line) && /usage write refused/.test(line)), "the write failure is logged");
+}
+
+test("a failure to record token use still returns the meals suggested from what is on hand", async () => {
+  await answersWithoutUsage("/weeks/2026-12-07/suggest", { on_hand: "lentils" });
+});
+
+test("a failure to record token use still returns the dinners suggested from tastes", async () => {
+  await answersWithoutUsage("/weeks/2026-12-07/suggest/dinners", { tastes: "vegetarian", today: "2026-12-09" });
+});
+
+test("a failure to record token use still saves and answers a price estimate", async () => {
+  // A household for each request: an item with a price is not asked about again.
+  const estimate = async (options) => {
+    const person = await signUp();
+    await verify(person);
+    await call("POST", "/plan", { token: person.token, body: { date: "2026-12-09", slot: "dinner", title: "Pizza night" } });
+    const run = await watchUsage(() => call("POST", "/weeks/2026-12-07/orders/estimate", { token: person.token }), options);
+    const orders = await call("GET", "/weeks/2026-12-07/orders", { token: person.token });
+    return { ...run, prices: orders.body.orders.flatMap((order) => order.items.map((item) => item.price)) };
+  };
+
+  const written = await estimate();
+  assert.deepEqual(written.answer, { status: 200, body: { estimated: 1 } });
+  assert.deepEqual(written.calls, [{ input_tokens: 5, output_tokens: 6 }]);
+  assert.deepEqual(written.logged, []);
+  assert.deepEqual(written.prices, [10]);
+
+  const refused = await estimate({ refuseUsage: true });
+  assert.deepEqual(refused.answer, written.answer);
+  assert.deepEqual(refused.calls, [{ input_tokens: 0, output_tokens: 0 }], "the call is still counted");
+  assert.ok(refused.logged.some((line) => /usage not recorded/.test(line) && /usage write refused/.test(line)), "the write failure is logged");
+  assert.deepEqual(refused.prices, [10]);
+});
+
 test("sign-in answers with the household the person is in once the password is checked", async () => {
   clock += 16 * 60_000;
   const person = await signUp();
