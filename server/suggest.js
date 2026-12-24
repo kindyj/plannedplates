@@ -208,7 +208,7 @@ export function createSuggester({ client = new Anthropic(), model = "claude-opus
 
     const request = [
       `<on_hand>\n${onHand}\n</on_hand>`,
-      `Already planned this week:\n${planned.map((p) => `- ${p.date} ${p.slot}: ${p.title}`).join("\n") || "(nothing)"}`,
+      `Already planned this week:\n${planned.map((p) => `- ${p.date} ${p.slot}${p.role === "side" ? " (side dish)" : ""}: ${p.title}`).join("\n") || "(nothing)"}`,
       `Favorite recipes:\n${favorites.map((t) => `- ${t}`).join("\n") || "(none saved)"}`,
       `<saved_recipes>\n${saved.map((recipe, i) => savedRecipeText(recipe, i + 1)).join("\n\n") || "(none use what is on hand)"}\n</saved_recipes>`,
     ].join("\n\n");
