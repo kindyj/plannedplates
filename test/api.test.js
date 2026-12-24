@@ -2238,6 +2238,91 @@ test("marks whose line has gone are listed once for each name they hold, after t
   assert.deepEqual((await week()).ordered, []);
 });
 
+// An item added to the week of 2026-12-07 and made a staple that is due every week.
+async function weeklyStaple(token, name) {
+  const { extra } = (await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name } })).body;
+  return (await call("POST", "/weeks/2026-12-07/staples", { token, body: { extra_id: extra.id, every: 1 } })).body.staple;
+}
+
+test("marks whose line has gone and whose names differ only in case and plural share one row, spelled as the first mark read", async () => {
+  const { token } = await signUp();
+  const week = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const place = async (keys, placed) => call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys, placed } });
+  // Staples' marks are read by name, ignoring case, so "Green Bean" is read before "green beans",
+  // though it is made second.
+  const second = await weeklyStaple(token, "green beans");
+  const first = await weeklyStaple(token, "Green Bean");
+  await place([`staple:${first.id}`, `staple:${second.id}`], true);
+  for (const { id } of [first, second]) await call("PUT", `/weeks/2026-12-07/staples/${id}`, { token, body: { skipped: true } });
+
+  const { ordered } = await week();
+  assert.deepEqual(
+    ordered.map((i) => [i.name, i.label, [...i.keys].sort()]),
+    [["Green Bean", "Green Bean", [`staple:${first.id}`, `staple:${second.id}`].sort()]],
+  );
+
+  // "Move these back" takes both marks off.
+  await place(ordered[0].keys, false);
+  assert.deepEqual((await week()).ordered, []);
+});
+
+test("a meal marked as had after its order was placed leaves its marks listed, and they can be moved back", async () => {
+  const { token } = await signUp();
+  const week = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const place = async (items, placed) =>
+    call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: items.flatMap((i) => i.keys), placed } });
+  const { recipe } = (await call("POST", "/recipes", { token, body: { title: "Steak", ingredients_text: "1 lb steak\n1 cup rice" } })).body;
+  const { entry } = (await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", recipe_id: recipe.id, title: "Steak" } })).body;
+  await place((await week()).orders.flatMap((o) => o.items), true);
+  const have = (value) => call("PUT", `/plan/${entry.id}/have`, { token, body: { have: value } });
+  await have(true);
+
+  // A fresh line's mark and a once-a-week line's mark.
+  const before = await week();
+  assert.deepEqual(
+    before.ordered.map((i) => [i.label, i.keys]),
+    [
+      ["rice", ["rice|cup"]],
+      ["steak", ["steak|lb@2026-12-07"]],
+    ],
+  );
+
+  // "Move these back" takes both off: with the meal no longer had, both lines are to order again.
+  await place(before.ordered, false);
+  assert.deepEqual((await week()).ordered, []);
+  await have(false);
+  const after = await week();
+  assert.deepEqual(after.ordered, []);
+  assert.deepEqual(after.orders.flatMap((o) => o.items.map((i) => [i.label, i.covered])).sort(), [
+    ["1 cup rice", false],
+    ["1 lb steak", false],
+  ]);
+});
+
+test("a staple skipped after it was ordered leaves its mark listed, and it can be moved back", async () => {
+  const { token } = await signUp();
+  const week = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const place = async (keys, placed) => call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys, placed } });
+  const water = await weeklyStaple(token, "Case of water");
+  const skip = (skipped) => call("PUT", `/weeks/2026-12-07/staples/${water.id}`, { token, body: { skipped } });
+  await place([`staple:${water.id}`], true);
+  await skip(true);
+
+  const before = await week();
+  assert.deepEqual(
+    before.ordered.map((i) => [i.label, i.keys]),
+    [["Case of water", [`staple:${water.id}`]]],
+  );
+
+  // "Move these back" takes it off: no longer skipped, the staple is to order again.
+  await place(before.ordered[0].keys, false);
+  assert.deepEqual((await week()).ordered, []);
+  await skip(false);
+  const after = await week();
+  assert.deepEqual(after.ordered, []);
+  assert.deepEqual(after.orders.flatMap((o) => o.items.map((i) => [i.label, i.covered])), [["Case of water", false]]);
+});
+
 test("the orders response marks the lines an order already placed holds, and their days stay out of the label", async () => {
   const { token } = await signUp();
   const orders = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
