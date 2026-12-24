@@ -1243,22 +1243,20 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   }
 
   // Written to the call as it was counted. Call ids are never reused, so the id
-  // alone names it, also when its maker has since deleted their account.
+  // alone names it, also when its maker has since deleted their account. A failure
+  // to write goes to the log and does not replace the answer the person is owed.
   function recordUsage(call, usage) {
-    db.prepare("UPDATE ai_calls SET input_tokens = ?, output_tokens = ? WHERE id = ?").run(usage.input_tokens, usage.output_tokens, call.id);
+    try {
+      db.prepare("UPDATE ai_calls SET input_tokens = ?, output_tokens = ? WHERE id = ?").run(usage.input_tokens, usage.output_tokens, call.id);
+    } catch (writeErr) {
+      console.error("usage not recorded:", writeErr);
+    }
   }
 
   // What a call that was made but gave no answer is answered with. The tokens it
-  // used are recorded first; a failure to record them goes to the log and does
-  // not replace the answer the person is owed.
+  // used are recorded first.
   function unansweredCall(call, err) {
-    if (err.usage) {
-      try {
-        recordUsage(call, err.usage);
-      } catch (writeErr) {
-        console.error("usage not recorded:", writeErr);
-      }
-    }
+    if (err.usage) recordUsage(call, err.usage);
     return new HttpError(502, err.message);
   }
 

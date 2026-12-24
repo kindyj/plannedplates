@@ -43,9 +43,9 @@ const SECTION_BY_WORD = new Map(
 const LISTED_FOODS = {
   produce: {
     herb: "mint dill thyme rosemary sage oregano chive chives tarragon lemongrass",
-    leafy: "arugula spring-mix swiss-chard collard-green mustard-green watercress frisee mache gai-lan microgreen pak-choy pak-choi choy-sum bokchoy",
+    leafy: "arugula spring-mix swiss-chard chard rhubarb collard-green mustard-green watercress frisee mache gai-lan microgreen pak-choy pak-choi choy-sum bokchoy",
     fruit: "grape strawberry blueberry raspberry blackberry cherry peach pear plum pineapple mango kiwi watermelon cantaloupe grapefruit clementine pumpkin eggplant",
-    vegetable: "shallot yam jalapeno brussels-sprout brussel-sprout asparagus green-bean snap-pea pea beet radish turnip parsnip leek artichoke okra kohlrabi jicama celeriac daikon bean-sprout",
+    vegetable: "shallot yam jalapeno brussels-sprout brussel-sprout brussell-sprout brussel-s-sprout alfalfa-sprout asparagus green-bean snap-pea pea beet radish turnip parsnip leek artichoke okra kohlrabi jicama celeriac daikon bean-sprout",
   },
   meat: {
     meat: "salami prosciutto pepperoni hot-dog chorizo brisket",
@@ -56,7 +56,7 @@ const LISTED_FOODS = {
 };
 const LISTED_FOOD_PARTS = Object.entries(LISTED_FOODS).flatMap(([section, kinds]) =>
   Object.entries(kinds).flatMap(([kind, names]) =>
-    names.split(" ").map((name) => ({ section, kind, parts: name.split("-") })),
+    names.split(" ").map((name) => ({ section, kind, name, parts: name.split("-") })),
   ),
 );
 // Words that leave a food the same food, with the kinds each is NOT said of.
@@ -66,12 +66,20 @@ const PLAIN_WORDS = new Map([
   ...("fresh baby sliced chopped diced minced large small medium whole ripe organic raw of lb lbs pound pounds oz ounce ounces cup cups g kg pint pints sprigs sprig fillet fillets bunch bunches head heads".split(" ").map((w) => [w, []])),
   ...["leaves", "leaf"].map((w) => [w, ["fruit"]]),
 ]);
-// A stalk is said of lemongrass here and of no other listed food.
+// Brussels sprouts as typed. "Brussel's" is read as the words "brussel" "s".
+const BRUSSELS = ["brussels-sprout", "brussel-sprout", "brussell-sprout", "brussel-s-sprout"];
+// Words said of a few listed foods and no others. A stalk is said on either
+// side of the name; a cut is said in front of it.
+const STALK_FOODS = new Set(["lemongrass", "asparagus", "leek", "chard", "swiss-chard", "rhubarb", ...BRUSSELS]);
+const CUT_FOODS = new Set(BRUSSELS);
 const STALK_WORDS = new Set(["stalk", "stalks"]);
+const CUT_WORDS = new Set(["shaved", "shredded"]);
 // A herb measured in spoons or pinches is the dried jar in a recipe. Telling
 // dried from fresh in general is a separate piece of work; this keeps such a
-// line where it was.
-const DRY_HERB_UNITS = new Set(["tsp", "tbsp", "pinch"]);
+// line where it was. A line with a stalk or a cut word, or one of these foods,
+// is kept there too.
+const SPOON_UNITS = new Set(["tsp", "tbsp", "pinch"]);
+const NOT_BY_THE_SPOON = new Set(["chard", "rhubarb", "alfalfa-sprout", "brussell-sprout", "brussel-s-sprout"]);
 
 // Whether a typed word is this word or, for a kind that has one, its plural.
 function isForm(word, part, kind) {
@@ -89,8 +97,20 @@ function isForm(word, part, kind) {
 function listedFoodSection(words, unit) {
   let found;
   const plain = [];
+  const stalks = [];
+  const cuts = [];
   for (let i = 0; i < words.length; ) {
-    if (PLAIN_WORDS.has(words[i]) || STALK_WORDS.has(words[i])) {
+    if (STALK_WORDS.has(words[i])) {
+      stalks.push(words[i]);
+      i++;
+      continue;
+    }
+    if (CUT_WORDS.has(words[i])) {
+      cuts.push({ afterFood: Boolean(found) });
+      i++;
+      continue;
+    }
+    if (PLAIN_WORDS.has(words[i])) {
       plain.push(words[i]);
       i++;
       continue;
@@ -101,10 +121,12 @@ function listedFoodSection(words, unit) {
     i += food.parts.length;
   }
   if (!found) return undefined;
-  if (found.kind === "herb" && DRY_HERB_UNITS.has(unit)) return undefined;
-  if (plain.some((w) => (STALK_WORDS.has(w) ? found.parts[0] !== "lemongrass" : PLAIN_WORDS.get(w).includes(found.kind)))) {
+  if (SPOON_UNITS.has(unit) && (found.kind === "herb" || NOT_BY_THE_SPOON.has(found.name) || stalks.length || cuts.length)) {
     return undefined;
   }
+  if (stalks.length && !STALK_FOODS.has(found.name)) return undefined;
+  if (cuts.length && (!CUT_FOODS.has(found.name) || cuts.some((cut) => cut.afterFood))) return undefined;
+  if (plain.some((w) => PLAIN_WORDS.get(w).includes(found.kind))) return undefined;
   return found.section;
 }
 
