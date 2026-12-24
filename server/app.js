@@ -710,14 +710,13 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       ingredients: z.array(Ingredient.extend({ on_hand: z.boolean().default(false) })).max(LIMITS.ingredientsPerRecipe),
       steps: z.array(text(1000)).max(50),
     });
-    // Either kind. A meal that is neither is refused by the field at fault in
-    // the kind it was sent as, which a plain union does not name.
+    // Either kind. A meal with a recipe_id is read only as a kept recipe, any
+    // other as a new meal, so a refusal names the field at fault in the kind it
+    // was sent as, which a plain union does not.
     const Meal = z.unknown().transform((meal, ctx) => {
-      const kept = Kept.safeParse(meal);
-      if (kept.success) return kept.data;
-      const fresh = Fresh.safeParse(meal);
-      if (fresh.success) return fresh.data;
-      for (const issue of (meal?.recipe_id != null ? kept : fresh).error.issues) ctx.addIssue({ ...issue });
+      const read = (meal?.recipe_id != null ? Kept : Fresh).safeParse(meal);
+      if (read.success) return read.data;
+      for (const issue of read.error.issues) ctx.addIssue({ ...issue });
       return z.NEVER;
     });
     const Accepted = z.object({
