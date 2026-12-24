@@ -694,6 +694,32 @@ test("a meal that cannot be placed is refused by the name of the field at fault"
   assert.deepEqual((await call("GET", "/weeks/2026-12-07", { token })).body.entries, []);
 });
 
+test("a meal with a recipe_id is read only as a kept recipe, whatever else it carries", async () => {
+  const { token } = await signUp();
+  const { recipe } = (await call("POST", "/recipes", { token, body: { title: "Dal", ingredients_text: "1 cup lentils" } })).body;
+  const full = { title: "Soup", servings: 2, ingredients: [{ quantity: 1, unit: "", name: "leek" }], steps: ["Simmer."] };
+  const place = (meal) => call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [{ ...full, ...meal, date: "2026-12-09", slot: "dinner" }] } });
+  const recipes = async () => (await call("GET", "/recipes", { token })).body.recipes.map((r) => r.title);
+  const planned = async () => (await call("GET", "/weeks/2026-12-07", { token })).body.entries;
+
+  for (const [fault, field] of [
+    [{ recipe_id: recipe.id, have: ["lentils"], have_at: [-1] }, /^meals\.0\.have_at\.0 /],
+    [{ recipe_id: recipe.id, have: "lentils" }, /^meals\.0\.have /],
+    [{ recipe_id: 0, have: ["lentils"] }, /^meals\.0\.recipe_id /],
+  ]) {
+    const { status, body } = await place(fault);
+    assert.equal(status, 400);
+    assert.match(body.error, field);
+    assert.deepEqual(await recipes(), ["Dal"]);
+    assert.deepEqual(await planned(), []);
+  }
+
+  const { status, body } = await place({ recipe_id: recipe.id, have: ["lentils"], have_at: [0] });
+  assert.equal(status, 201);
+  assert.deepEqual(body.entries.map((e) => [e.recipe_id, e.title]), [[recipe.id, "Dal"]]);
+  assert.deepEqual(await recipes(), ["Dal"]);
+});
+
 test("dinner ideas start from the tastes typed, one for each dinner not yet planned from today, and need a confirmed email", async () => {
   const person = await signUp();
   const { token } = person;
