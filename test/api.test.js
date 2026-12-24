@@ -540,6 +540,44 @@ test("suggestions come from what is on hand, need a confirmed email and stop at 
   assert.equal((await ask("lentils")).status, 200);
 });
 
+test("the call from what is on hand marks each planned side as a side dish, and the call from tastes leaves sides out", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  const plan = (body) => call("POST", "/plan", { token, body });
+  // The text Claude is sent for the input a route handed the suggester.
+  const requestFor = async (input) => {
+    let request;
+    const answer = input.tastes != null ? { dinners: [] } : { ideas: [] };
+    const create = async (params) => {
+      request = params.messages[0].content;
+      return { stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 2 }, content: [{ type: "text", text: JSON.stringify(answer) }] };
+    };
+    await createSuggester({ client: { beta: { messages: { create } } } })(input);
+    return request;
+  };
+  const requestAfter = async (path, body) => {
+    assert.equal((await call("POST", path, { token, body })).status, 200);
+    return requestFor(suggestCalls.at(-1));
+  };
+  const fromOnHand = () => requestAfter("/weeks/2026-12-07/suggest", { on_hand: "rice" });
+  const onHandText = (planned) =>
+    `<on_hand>\nrice\n</on_hand>\n\nAlready planned this week:\n${planned}\n\nFavorite recipes:\n(none saved)\n\n<saved_recipes>\n(none use what is on hand)\n</saved_recipes>`;
+
+  await plan({ date: "2026-12-08", slot: "dinner", title: "Chili" });
+  assert.equal(await fromOnHand(), onHandText("- 2026-12-08 dinner: Chili"));
+
+  await plan({ date: "2026-12-09", slot: "dinner", title: "Tacos", side: { title: "Beans" } });
+  assert.equal(
+    await fromOnHand(),
+    onHandText("- 2026-12-08 dinner: Chili\n- 2026-12-09 dinner: Tacos\n- 2026-12-09 dinner (side dish): Beans"),
+  );
+  assert.equal(
+    await requestAfter("/weeks/2026-12-07/suggest/dinners", { tastes: "anything", today: "2026-12-07" }),
+    "<tastes>\nanything\n</tastes>\n\n<planned>\n- Chili\n- Tacos\n</planned>",
+  );
+});
+
 test("a suggested dinner placed on a day is planned as already had, and only what is missing is listed to buy", async () => {
   const { token } = await signUp();
   const idea = {
