@@ -15,12 +15,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: |
-          answer=""
           for try in 1 2 3; do
-            answer=$(curl -fsS --max-time 60 https://plannedplates.com/api/backup) && break
+            answer=$(curl -sS --max-time 60 -w ' %{http_code}' https://plannedplates.com/api/backup) || true
+            [ "$answer" = '{"recent":true} 200' ] && exit 0
             sleep 30
           done
-          if [ "$answer" != '{"recent":true}' ]; then
-            echo "::error::The site does not report a database backup from the last two days."
-            exit 1
-          fi
+          echo "::error::The site does not report a database backup from the last two days."
+          exit 1

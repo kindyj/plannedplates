@@ -1,7 +1,7 @@
 {
   "Name": "PlannedPlates backup writer",
   "IsCustom": true,
-  "Description": "Adds copies of the database to the backup container and lists them.",
+  "Description": "Adds copies of the database to the backup container. Assigned with the condition in azure/backup-role-condition.txt.",
   "Actions": [],
   "NotActions": [],
   "DataActions": [

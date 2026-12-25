@@ -23,94 +23,107 @@ The site runs on Azure App Service behind Cloudflare. Set up on 2026-12-09.
 
 The app sends a copy of its database to Azure Blob Storage once a day, and Azure deletes each copy after 30 days (the owner's decision, 2026-12-25, issue #2). `server/backup.js` does it.
 
-- **Where:** the private container `backups` in the storage account `plannedplatesbackups`, resource group `plannedplates`, in another region (East US 2) than the app. A copy is named by the UTC time it was taken: `plannedplates-20261225T060000Z.db`.
+- **Where:** the private container `backups` in a storage account of its own, in resource group `plannedplates` and in another region (East US 2) than the app. The setup script makes the account's name up and tags the account `use=database-backups`, which is how to find it. A copy is named by the UTC time it was taken: `plannedplates-20261225T060000Z.db`.
 - **When:** the app looks at the container as it starts and every hour after that, and takes a copy when the newest is a day old. A restart or a deploy neither skips a day nor adds a copy.
-- **How:** SQLite's backup API copies the database while it is in use, the copy is checked, and only a sound copy is sent.
-- **Access:** the web app's managed identity, with a role that can add and read copies and cannot change or delete one (`azure/backup-role.json`). There is no key. The account refuses key access.
+- **How:** SQLite's backup API copies the database while it is in use, a worker thread checks that the copy is undamaged and has every table, and only then is it sent. What a stopped copy left in the temporary folder is removed an hour or more later.
+- **What it costs the site:** one pause a day, at the end of the copy, while the disk takes in the last of it. Under constant writes on a desktop PC (2026-12-25, Node 22.24.0) the longest was about 0.03 s for a 2 MB database, 0.1 s for 10 MB and 0.4 to 1.7 s for 62 MB. It has not been measured on the host.
+- **Access:** the web app's managed identity, with a role on that container alone (`azure/backup-role.json`) and a condition on it (`azure/backup-role-condition.txt`). The app may add a copy and list the copies, and nothing more. There is no key, and the account refuses key access.
+- **How long:** `azure/backup-retention.json` deletes everything in the account 30 days after it was made. Azure applies it about once a day, so a copy goes within a day or so of that. **Leave blob soft delete off:** it keeps what the rule has deleted.
 - **Setting:** `BACKUP_CONTAINER_URL` is the container's address. It is not a secret. Without it no copy is made.
 
 ### Is there a recent backup?
 
 ```bash
-curl -fsS --max-time 60 https://plannedplates.com/api/backup
+curl -sS --max-time 60 -w ' %{http_code}\n' https://plannedplates.com/api/backup
 ```
 
-- `{"recent":true}` means a copy taken less than two days ago was in storage the last time the app looked, within the last hour or so.
-- **Anything else means there is no backup:** `{"recent":false}`, any other answer, no answer or an error. The app answers `false` when it cannot read the storage, and for the first moments after it starts, so ask again a minute after a restart.
+- `{"recent":true} 200` means that when the app last looked, within the last hour or so, storage held a copy the size of a real database that Azure received less than two days ago.
+- **Anything else means there is no backup:** `{"recent":false} 200`, any other answer or status, no answer or an error. The app answers `false` when it cannot read the storage, and for the first moments after it starts, so ask again a minute after a restart.
 
 To decide by it, compare the whole answer:
 
 ```bash
-[ "$(curl -fsS --max-time 60 https://plannedplates.com/api/backup)" = '{"recent":true}' ] && echo "backup: recent" || echo "backup: NONE"
+[ "$(curl -sS --max-time 60 -w ' %{http_code}' https://plannedplates.com/api/backup)" = '{"recent":true} 200' ] && echo "backup: recent" || echo "backup: NONE"
 ```
 
 The workflow `.github/workflows/backup-check.yml` asks the same once a day and fails when the answer is anything else; GitHub emails the owner about the failed run. GitHub turns scheduled workflows off in a public repository after 60 days without activity, so look at it after a quiet spell. The app also writes `NO RECENT BACKUP` to its log every hour that it is true, with the reason on the line before.
 
 ### Setting it up
 
-Once, by the owner or a session the owner authorises, in Git Bash at the repository's root, signed in to `az`. The last command restarts the app: do not deploy for 5 minutes after it.
+Once, by the owner or a session the owner authorises, in Git Bash at the repository's root, signed in to `az`:
 
 ```bash
-export MSYS_NO_PATHCONV=1
-SUB=$(az account show --query id -o tsv)
-CONTAINER=/subscriptions/$SUB/resourceGroups/plannedplates/providers/Microsoft.Storage/storageAccounts/plannedplatesbackups/blobServices/default/containers/backups
-
-# The account, the private container and the 30-day rule.
-az storage account create -g plannedplates -n plannedplatesbackups -l eastus2 --kind StorageV2 --sku Standard_LRS --access-tier Cool \
-  --min-tls-version TLS1_2 --https-only true --allow-blob-public-access false --allow-shared-key-access false \
-  --public-network-access Enabled --output none
-az storage container-rm create -g plannedplates --storage-account plannedplatesbackups -n backups --public-access off --output none
-az storage account management-policy create -g plannedplates --account-name plannedplatesbackups --policy @azure/backup-retention.json --output none
-
-# The app's identity, and its access to that container alone.
-ROLE="$(cygpath -m "$(mktemp -d)")/role.json"
-sed "s/<sub>/$SUB/" azure/backup-role.json > "$ROLE"
-az role definition create --role-definition "$ROLE" --output none
-APP_ID=$(az webapp identity assign -g plannedplates -n plannedplates --query principalId -o tsv)
-az role assignment create --assignee-object-id "$APP_ID" --assignee-principal-type ServicePrincipal \
-  --role "PlannedPlates backup writer" --scope "$CONTAINER" --output none
-
-# The owner's own access, to download a copy. Owning the subscription does not give it.
-az role assignment create --assignee-object-id "$(az ad signed-in-user show --query id -o tsv)" --assignee-principal-type User \
-  --role "Storage Blob Data Reader" --scope "$CONTAINER" --output none
-
-# Switches backups on, and restarts the app.
-az webapp config appsettings set -g plannedplates -n plannedplates \
-  --settings BACKUP_CONTAINER_URL=https://plannedplatesbackups.blob.core.windows.net/backups --output none
+bash scripts/setup-backups.sh --dry-run   # shows each change and makes none
+bash scripts/setup-backups.sh
 ```
 
-- A new role can take some minutes to work. If the first try fails, the app tries again an hour later.
-- **Leave blob soft delete and versioning off.** Either keeps a copy after the 30-day rule has deleted it.
-- Azure applies the 30-day rule about once a day, so a copy goes within a day or so of turning 30 days old.
+- It stops at the first thing that fails. Run it again to carry on: it finds the account it made by its tag. A role that was made a moment ago can take a few minutes to be found, so a stop at the role assignment is worth one more try after five minutes.
+- Its last step is the app setting, which restarts the app and switches backups on. Before that it checks that the account is in this resource group, that it refuses keys and public access, that the app holds exactly one role on the container with its condition, and that no deploy is running. **Do not deploy for 5 minutes after it.**
+- If the first copy is refused because the role is not in force yet, the app tries again an hour later.
+
+Then check the app's access from the host, once there is a copy and at least 5 minutes after the script: open the web app's SSH console in the Azure portal and run
+
+```bash
+cd /home/site/wwwroot && node scripts/check-backup-access.js
+```
+
+It must print `list: 200`, `download: 403` and `As intended.` (If it says a setting or the identity is missing, the console was not given the app's settings, and the check has shown nothing.) Run it again after any change to the app's roles.
+
+**A lock is worth adding** once that has passed. It stops the storage account from being deleted by mistake; it does not stop the 30-day rule. It also stops a role on the account from being removed, so a restore lifts it for a while (below).
+
+```bash
+ACCOUNT=$(az storage account list -g plannedplates --query "[?tags.use=='database-backups'].name" -o tsv)
+az lock create -g plannedplates --resource-type Microsoft.Storage/storageAccounts --resource-name "$ACCOUNT" -n keep-backups --lock-type CanNotDelete --output none
+```
 
 ### Restoring
 
-A copy holds people's accounts and plans. Download it to a folder outside any repository, never print its rows, and delete the folder when done. In Git Bash at the repository's root, after `npm ci`:
+A copy holds people's accounts and plans. Download it to a folder outside any repository, never print its rows, and delete the folder when done. In one Git Bash shell at the repository's root, after `npm ci`:
 
-1. List the copies and download one:
-
-   ```bash
-   az storage blob list --account-name plannedplatesbackups -c backups --auth-mode login --query "[].{name:name, bytes:properties.contentLength}" -o table
-   az storage blob download --account-name plannedplatesbackups -c backups --auth-mode login -n <name> -f <folder>/<name> --output none
-   ```
-
-2. Check it and make it ready: `node scripts/restore-backup.js <folder>/<name> <folder>/restored`. It must end with `The copy is sound.` It prints how many rows each table has and writes `<folder>/restored/plannedplates.db`.
-3. Run the server on it: `PORT=3055 DATA_DIR=<folder>/restored PUBLIC_URL=http://localhost:3055 FAKE_MAIL=1 FAKE_AI=1 SQLITE_JOURNAL=DELETE node server/index.js`. From another shell, `curl -s -o /dev/null -w "%{http_code}" http://localhost:3055/api/me` must print 401. Stop the server.
-
-**That much is a trial restore, and it touches nothing on the host.** To put the copy on the live site, which is the owner's to decide, go on. What people did after the copy was taken is not in it.
-
-4. Send it to a new folder on the host, beside the live one (`/home/data`), so that nothing is overwritten. Name the folder for the day:
+1. Give yourself access to download, for this restore only. Owning the subscription does not give it.
 
    ```bash
    export MSYS_NO_PATHCONV=1
+   ACCOUNT=$(az storage account list -g plannedplates --query "[?tags.use=='database-backups'].name" -o tsv)
+   SCOPE=$(az storage account show -g plannedplates -n "$ACCOUNT" --query id -o tsv)/blobServices/default/containers/backups
+   ME=$(az ad signed-in-user show --query id -o tsv)
+   az role assignment create --assignee-object-id "$ME" --assignee-principal-type User --role "Storage Blob Data Reader" --scope "$SCOPE" --output none
+   ```
+
+2. List the copies, with the time Azure received each, and download one. Go by that time and not only by the name. A refusal in the first minutes means the role is not in force yet.
+
+   ```bash
+   az storage blob list --account-name "$ACCOUNT" -c backups --auth-mode login --query "[].{name:name, created:properties.creationTime, bytes:properties.contentLength}" -o table
+   az storage blob download --account-name "$ACCOUNT" -c backups --auth-mode login -n <name> -f <folder>/<name> --output none
+   ```
+
+3. Take the access away again:
+
+   ```bash
+   az lock delete -g plannedplates --resource-type Microsoft.Storage/storageAccounts --resource-name "$ACCOUNT" -n keep-backups   # if there is a lock
+   az role assignment delete --assignee "$ME" --role "Storage Blob Data Reader" --scope "$SCOPE"
+   az role assignment list --scope "$SCOPE" --query "length([?principalId=='$ME'])" -o tsv   # must print 0
+   ```
+
+   Then put the lock back with the command under "Setting it up".
+
+4. Check the copy and make it ready: `node scripts/restore-backup.js <folder>/<name> <folder>/restored`. It must end with `The copy is sound.` It writes `<folder>/restored/plannedplates.db` and prints how many rows each table has. Nobody is signed in in the restored database and no emailed link in it works: `sessions` and `email_tokens` are emptied.
+5. Run the server on it: `PORT=3055 DATA_DIR=<folder>/restored PUBLIC_URL=http://localhost:3055 FAKE_MAIL=1 FAKE_AI=1 SQLITE_JOURNAL=DELETE node server/index.js`. From another shell, `curl -s -o /dev/null -w "%{http_code}" http://localhost:3055/api/me` must print 401. Stop the server.
+
+**That much is a trial restore, and it does not touch the live site.** To put the copy on the live site, which is the owner's to decide, go on. Everything is then as it was when the copy was taken: what people did after that is not in it, and accounts that changed since then need handling by hand.
+
+6. **Try the upload with a harmless file first.** Whether the host accepts a path outside `/home/site/wwwroot` has not been verified. Send a small text file to a new folder with the command in step 7, look for it in the web app's SSH console, and delete it. If it is refused, stop: the copy has to reach the host some other way, and the site is as it was.
+7. Send the restored database to a new folder on the host, beside the live one (`/home/data`), so that nothing is overwritten. Name the folder for the day:
+
+   ```bash
    az webapp deploy -g plannedplates -n plannedplates --src-path <folder>/restored/plannedplates.db --type static \
      --target-path /home/restored-<YYYYMMDD>/plannedplates.db --clean false --restart false --output none
    ```
 
-5. Point the app at it, which restarts it: `az webapp config appsettings set -g plannedplates -n plannedplates --settings DATA_DIR=/home/restored-<YYYYMMDD> --output none`.
-6. Check that https://plannedplates.com answers 200 and `https://plannedplates.com/api/me` 401. To go back, set `DATA_DIR` to what it was.
+8. Point the app at it, which restarts it: `az webapp config appsettings set -g plannedplates -n plannedplates --settings DATA_DIR=/home/restored-<YYYYMMDD> --output none`.
+9. Check that https://plannedplates.com answers 200 and `https://plannedplates.com/api/me` 401. To go back, set `DATA_DIR` to what it was.
 
-Steps 4 to 6 have not been tried on the host.
+Steps 6 to 9 have not been tried on the host.
 
 ## Deploying
 

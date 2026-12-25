@@ -1,16 +1,21 @@
 {
   "rules": [
     {
-      "name": "delete-old-copies",
+      "name": "delete-after-30-days",
       "enabled": true,
       "type": "Lifecycle",
       "definition": {
         "filters": {
-          "blobTypes": ["blockBlob"],
-          "prefixMatch": ["backups/plannedplates-"]
+          "blobTypes": ["blockBlob", "appendBlob"]
         },
         "actions": {
           "baseBlob": {
+            "delete": { "daysAfterCreationGreaterThan": 30 }
+          },
+          "snapshot": {
+            "delete": { "daysAfterCreationGreaterThan": 30 }
+          },
+          "version": {
             "delete": { "daysAfterCreationGreaterThan": 30 }
           }
         }
