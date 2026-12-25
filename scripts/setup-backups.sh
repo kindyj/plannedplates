@@ -33,19 +33,18 @@ change() {
   fi
 }
 lower() { tr '[:upper:]' '[:lower:]'; }
-# The name of a role and what it allows, on one line: of the custom roles that
+# The name of a role, what it allows and where it can be given, on one line: of the custom roles that
 # match a query, and as azure/backup-role.json has it.
 role_facts() {
-  az role definition list --custom-role-only true -g "$GROUP" -o tsv --query "[?$1].[roleName, to_string(length(permissions)), join(',', sort(permissions[].actions[])), join(',', sort(permissions[].notActions[])), join(',', sort(permissions[].dataActions[])), join(',', sort(permissions[].notDataActions[]))]" | lower
+  az role definition list --custom-role-only true -g "$GROUP" -o tsv --query "[?$1].[roleName, to_string(length(permissions)), join(',', sort(permissions[].actions[])), join(',', sort(permissions[].notActions[])), join(',', sort(permissions[].dataActions[])), join(',', sort(permissions[].notDataActions[])), join(',', sort(assignableScopes[]))]" | lower
 }
-ROLE_FACTS=$(node -e '
-  const role = JSON.parse(require("fs").readFileSync("azure/backup-role.json", "utf8"));
-  const lists = [role.Actions, role.NotActions, role.DataActions, role.NotDataActions].map((list) => list.sort().join(","));
-  console.log([role.Name, 1, ...lists].join("\t"));
-' | lower)
-
 SUB=$(az account show --query id -o tsv)
 [ -n "$SUB" ] || stop "az named no subscription."
+ROLE_FACTS=$(node -e '
+  const role = JSON.parse(require("fs").readFileSync("azure/backup-role.json", "utf8").replaceAll("<sub>", process.argv[1]));
+  const lists = [role.Actions, role.NotActions, role.DataActions, role.NotDataActions, role.AssignableScopes].map((list) => list.sort().join(","));
+  console.log([role.Name, 1, ...lists].join("\t"));
+' "$SUB" | lower)
 
 # A role of this name that allows something else is not used, and not changed.
 FOUND_ROLE=$(role_facts "roleName=='$ROLE'")

@@ -17,9 +17,11 @@ const CONDITION = readFileSync(join(root, "azure", "backup-role-condition.txt"),
 const bash = process.platform === "win32" ? resolve(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "../../../bin/bash.exe") : "bash";
 
 // What the script reads of a role: its name, how many permission blocks it has,
-// and its actions, not-actions, data actions and not-data-actions.
+// its actions, not-actions, data actions and not-data-actions, and where it can
+// be given.
 const BLOBS = "Microsoft.Storage/storageAccounts/blobServices/containers/blobs";
-const ROLE = `PlannedPlates backup writer\t1\t\t\t${BLOBS}/add/action,${BLOBS}/read\t`;
+const GROUP_SCOPE = `/subscriptions/${SUB}/resourceGroups/plannedplates`;
+const ROLE = `PlannedPlates backup writer\t1\t\t\t${BLOBS}/add/action,${BLOBS}/read\t\t${GROUP_SCOPE}`;
 const ROLE_ID = "22222222-2222-2222-2222-222222222222";
 
 // The stand-in writes each call down, one argument to a line, and answers from
@@ -27,13 +29,15 @@ const ROLE_ID = "22222222-2222-2222-2222-222222222222";
 const AZ = `#!/usr/bin/env bash
 { printf '%s\\n' "$@"; echo "--end--"; } >> "$CALLS"
 if [ -n "\${FAIL-}" ] && [[ "$*" == "$FAIL"* ]]; then echo "az: refused" >&2; exit 1; fi
+# A query that does not ask where the role can be given is not told.
+role() { if [[ "$2" == *"sort(assignableScopes[])"* ]]; then printf '%s' "$1"; else printf '%s' "\${1%$'\\t'*}"; fi; }
 case "$*" in
   "account show"*) echo "${SUB}" ;;
   "storage account list"*) printf '%s' "\${EXISTING-}" ;;
   "storage account show"*allowSharedKeyAccess*) echo "\${CLOSED-true}" ;;
   "storage account show"*) while [ "$1" != -n ]; do shift; done; echo "\${ID-/subscriptions/${SUB}/resourcegroups/plannedplates/providers/Microsoft.Storage/storageAccounts/$2}" ;;
-  "role definition list"*"[?roleName=="*) printf '%s' "\${ROLE_THERE-}" ;;
-  "role definition list"*"[?name=='${ROLE_ID}']"*) printf '%s\\n' "$HELD_ROLE" ;;
+  "role definition list"*"[?roleName=="*) role "\${ROLE_THERE-}" "$*" ;;
+  "role definition list"*"[?name=='${ROLE_ID}']"*) role "$HELD_ROLE" "$*"; echo ;;
   "webapp identity assign"*) echo "11111111-1111-1111-1111-111111111111" ;;
   "role assignment create"*) touch "$CALLS.assigned" ;;
   "role assignment list"*length*) if [ -n "\${ASSIGNED-}" ]; then echo "$ASSIGNED"; elif [ -e "$CALLS.assigned" ]; then echo 1; else echo 0; fi ;;
@@ -131,6 +135,7 @@ for (const [what, env, reason] of [
   ["the app's role has no condition", { FOUND_CONDITION: "" }, /exactly one role/],
   ["the app's role has another name", { HELD_ROLE: ROLE.replace("writer", "reader") }, /is not the one in/],
   ["the app's role allows more on the data", { HELD_ROLE: ROLE.replace(`${BLOBS}/read`, `${BLOBS}/delete,${BLOBS}/read`) }, /is not the one in/],
+  ["the app's role can be given in more places", { HELD_ROLE: `${ROLE},/subscriptions/${SUB}` }, /is not the one in/],
   ["the app's role is not a custom one", { HELD_ROLE: "" }, /is not the one in/],
   ["the app holds a second role", { ASSIGNED: "2" }, /exactly one role/],
   ["a deploy is running", { DEPLOYED: "false" }, /a deploy is running/],
@@ -156,6 +161,8 @@ test("a role of the same name that differs stops the setup before anything chang
     ROLE.replace("\t1\t\t", "\t1\tMicrosoft.Storage/storageAccounts/read\t"),
     ROLE.replace(`${BLOBS}/read`, `${BLOBS}/read,${BLOBS}/write`),
     ROLE.replace("\t1\t", "\t2\t"),
+    ROLE.replace(GROUP_SCOPE, `/subscriptions/${SUB}`),
+    ROLE.replace(GROUP_SCOPE, `${GROUP_SCOPE},${GROUP_SCOPE}-other`),
     `${ROLE}\n${ROLE}`,
   ]) {
     for (const args of [[], ["--dry-run"]]) {

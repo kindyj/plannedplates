@@ -11,8 +11,9 @@ import * as sqlite from "node:sqlite";
 import { after, before, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createApp } from "../server/app.js";
+import { assertOnlySchema } from "../server/backup-check.js";
 import { closeAccess, createBackups, createBlobStore, restoreBackup, snapshot } from "../server/backup.js";
-import { openDb } from "../server/db.js";
+import { ADDED_COLUMNS, openDb } from "../server/db.js";
 import { openDb as openDbBefore } from "./db-before-autoincrement.js";
 
 // Everything here talks to a stand-in for the host's token service and for
@@ -690,11 +691,115 @@ async function changedCopy(change) {
 
 test("a restore takes a copy from before a table, an index or a column was added", async () => {
   const { rows } = await restoreBackup(
-    await changedCopy((db) => db.exec("DROP TABLE staple_weeks; DROP INDEX invitations_sender; ALTER TABLE recipes DROP COLUMN steps")),
+    await changedCopy((db) => {
+      db.exec("DROP TABLE staple_weeks; DROP INDEX invitations_sender; DROP INDEX ai_calls_user_day; DROP INDEX extras_entry");
+      for (const [table, column] of ADDED_COLUMNS) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+    }),
     newPath("into"),
   );
   assert.equal(rows.users, 3);
   assert.ok(!("staple_weeks" in rows));
+});
+
+test("a restore refuses a copy without a column that was there from the start", async () => {
+  const path = await changedCopy((db) => db.exec("ALTER TABLE recipes DROP COLUMN steps"));
+  await assert.rejects(restoreBackup(path, newPath("into")), /that is not in the schema/);
+});
+
+// users and plan_entries have columns in ADDED_COLUMNS beside these.
+for (const [table, column] of [["users", "email_verified_at"], ["plan_entries", "note"]]) {
+  test(`a restore refuses a copy whose ${table} table lacks ${column}`, async () => {
+    const path = await changedCopy((db) => db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`));
+    await assert.rejects(restoreBackup(path, newPath("into")), /that is not in the schema/);
+  });
+}
+
+// The check, given what server/db.js defines with one table's statement altered.
+// SQLite itself will not read some of these from a file.
+function checkAltered(table, from, to) {
+  const db = track(openDb(":memory:"));
+  const objects = db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema").all();
+  const object = objects.find(({ name }) => name === table);
+  assert.ok(object.sql.includes(from), `${table} has ${from}`);
+  object.sql = object.sql.replace(from, () => to);
+  assertOnlySchema({ prepare: () => ({ all: () => objects }) });
+}
+
+test("the schema check reads as space what SQLite reads as space", () => {
+  for (const space of ["\t", "\n", "\r", "\f", " \v", "\f\v ", "\t\v ", "\n\v ", "\r\v ", "\r\n\v ", " \ufeff", "/* a note */", " -- a note\n"]) {
+    assert.doesNotThrow(() => checkAltered("users", "email TEXT NOT", `email TEXT${space}NOT`), JSON.stringify(space));
+  }
+});
+
+test("the schema check reads nothing else as space", () => {
+  const refused = (written) => assert.throws(() => checkAltered("users", "email TEXT NOT", `email TEXT${written}NOT`), /not in the schema/, JSON.stringify(written));
+  // A vertical tab is space only when it follows other space.
+  refused("\v");
+  for (const other of ["\u0085", "\u00a0", "\u1680", "\u2003", "\u2028", "\u3000"]) {
+    // Between two words, and on its own between two spaces.
+    refused(other);
+    refused(` ${other} `);
+  }
+  // A byte order mark is not the start of a run of space.
+  refused(" \ufeff\v");
+  // A byte order mark that ends a word is part of it.
+  assert.throws(() => checkAltered("users", "email TEXT NOT", "email TEXT\ufeff NOT"), /not in the schema/);
+});
+
+test("the schema check reads only ASCII letters the same in either case", () => {
+  assert.doesNotThrow(() => checkAltered("sessions", "token_hash", "TOKEN_HASH"));
+  // U+212A, the kelvin sign, is a small k to JavaScript and not to SQLite.
+  assert.throws(() => checkAltered("sessions", "token_hash", "to\u212Aen_hash"), /not in the schema/);
+});
+
+test("the schema check reads a plain name the same quoted, and a quoted value as written", () => {
+  assert.doesNotThrow(() => checkAltered("sessions", "token_hash", '"TOKEN_HASH"'));
+  assert.throws(() => checkAltered("plan_entries", "DEFAULT 'main'", "DEFAULT 'Main'"), /not in the schema/);
+});
+
+test("the schema check refuses a copy whose table is declared differently before its columns", () => {
+  assert.throws(() => checkAltered("users", "CREATE TABLE users", "CREATE TEMP TABLE users"), /not in the schema/);
+});
+
+test("the schema check refuses a copy whose table is declared differently after its columns", () => {
+  assert.throws(() => checkAltered("users", "joined_at INTEGER NOT NULL DEFAULT 0)", "joined_at INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID"), /not in the schema/);
+});
+
+test("the schema check refuses a column or a constraint that is there twice", () => {
+  assert.throws(() => checkAltered("recipes", "title TEXT NOT NULL,", "title TEXT NOT NULL, title TEXT NOT NULL,"), /not in the schema/);
+  const key = "PRIMARY KEY (household_id, week_start, key)";
+  assert.throws(() => checkAltered("grocery_checks", key, `${key}, ${key}`), /not in the schema/);
+});
+
+test("the schema check lets a column be absent only from the table it was added to", () => {
+  // user_id was added to ai_calls; these two tables have had it from the start.
+  for (const table of ["sessions", "email_tokens"]) {
+    assert.throws(() => checkAltered(table, "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,", ""), /not in the schema/, table);
+  }
+  const key = ",\n  PRIMARY KEY (household_id, week_start, key)";
+  assert.throws(() => checkAltered("grocery_checks", key, ""), /not in the schema/);
+});
+
+test("a name goes into a restore's message with its control characters written out", async () => {
+  const plain = (...written) => (err) => {
+    assert.doesNotMatch(err.message, /\p{Cc}/u);
+    for (const text of written) assert.ok(err.message.includes(text), err.message);
+    return true;
+  };
+  const name = "a\u001b\u007f\u009bz";
+  const table = (db) => db.exec(`CREATE TABLE "${name}" (a)`);
+  await assert.rejects(restoreBackup(await changedCopy(table), newPath("into")), plain("table", "a\\u001b\\u007f\\u009bz"));
+  // A statement SQLite cannot read: its own message names the table.
+  const unreadable = await changedCopy((db) => {
+    table(db);
+    rewrite("UPDATE sqlite_schema SET sql = 'CREATE TABLE ???' WHERE name LIKE 'a%z'")(db);
+  });
+  await assert.rejects(restoreBackup(unreadable, newPath("into")), plain("malformed", "a\\u001b\\u007f\\u009bz"));
+  // What kind of thing it is comes from the file as well.
+  const objects = [{ type: "ta\u009bble", name: "spare", tbl_name: "spare", sql: null }];
+  assert.throws(() => assertOnlySchema({ prepare: () => ({ all: () => objects }) }), plain("ta\\u009bble"));
+  objects[0].type = null;
+  assert.throws(() => assertOnlySchema({ prepare: () => ({ all: () => objects }) }), /that is not in the schema/);
 });
 
 test("a restore takes a copy of a database that began as an older version", async () => {

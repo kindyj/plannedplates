@@ -1,10 +1,20 @@
 import * as sqlite from "node:sqlite";
 import { isMainThread, workerData } from "node:worker_threads";
-import { openDb } from "./db.js";
+import { ADDED_COLUMNS, openDb } from "./db.js";
 
 // The checks a copy of the database passes before it counts as one.
 
-const objectsIn = (db) => db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name").all();
+// Text from a file, with its control characters written out, for a message.
+const printable = (text) => text.replace(/\p{Cc}/gu, (char) => `\\u${char.codePointAt(0).toString(16).padStart(4, "0")}`);
+
+function objectsIn(db) {
+  try {
+    return db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name").all();
+  } catch (err) {
+    // SQLite's own message can name what it could not read.
+    throw new Error(printable(err.message), { cause: err });
+  }
+}
 
 // Every table and index server/db.js defines, with those SQLite makes for them.
 function schemaObjects() {
@@ -20,14 +30,21 @@ const tableNames = (objects) => objects.filter(({ type, name }) => type === "tab
 export const schemaTables = () => tableNames(schemaObjects());
 export const tablesIn = (db) => tableNames(objectsIn(db));
 
-const TOKEN = /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^']|'')*'|"(?:[^"]|"")*"|\w+|\s+|[^]/g;
+// Split as SQLite splits it. A run of space begins with a space, tab, line
+// break or form feed and may go on with vertical tabs, and a byte order mark
+// where a word would begin is space too. Every other character outside ASCII
+// is part of a word.
+const TOKEN = /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^']|'')*'|"(?:[^"]|"")*"|[\t\n\f\r ][\t\n\v\f\r ]*|\ufeff|[\w\u0080-\uffff]+|[^]/g;
+const SKIPPED = /^(--|\/\*|[\t\n\f\r \ufeff])/;
+// SQLite reads only the ASCII letters the same in either case.
+const small = (text) => text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 // The words of a statement: no comments or spacing, small letters outside
 // quotes, and a plain name the same with and without its quotes.
 const words = (sql) =>
   sql
     .match(TOKEN)
-    .filter((token) => !/^(--|\/\*|\s)/.test(token))
-    .map((token) => (/^'/.test(token) ? token : /^"\w+"$/.test(token) ? token.slice(1, -1).toLowerCase() : /^"/.test(token) ? token : token.toLowerCase()));
+    .filter((token) => !SKIPPED.test(token))
+    .map((token) => (/^'/.test(token) ? token : /^"\w+"$/.test(token) ? small(token.slice(1, -1)) : /^"/.test(token) ? token : small(token)));
 
 // The statement that makes a table as what comes before its columns, its
 // columns and constraints, and what comes after them.
@@ -59,9 +76,17 @@ function sameObject(found, defined) {
   if (found.sql === null || defined.sql === null) return found.sql === defined.sql;
   if (found.type !== "table") return words(found.sql).join(" ") === words(defined.sql).join(" ");
   // A table that has been in use for long has the same columns in another order,
-  // and one from before a column was added is without it.
+  // and one from before a column was added is without it. Nothing is there twice,
+  // and only a column in ADDED_COLUMNS may be absent.
   const [a, b] = [tableParts(found.sql), tableParts(defined.sql)];
-  return a.head === b.head && a.tail === b.tail && a.items.every((item) => b.items.includes(item));
+  const added = ADDED_COLUMNS.filter(([table]) => table === defined.name).map(([, column]) => column);
+  return (
+    a.head === b.head &&
+    a.tail === b.tail &&
+    new Set(a.items).size === a.items.length &&
+    a.items.every((item) => b.items.includes(item)) &&
+    b.items.every((item) => a.items.includes(item) || added.includes(item.split(" ")[0]))
+  );
 }
 
 // Refuses a database with anything in it that server/db.js does not define: a
@@ -72,7 +97,7 @@ export function assertOnlySchema(db) {
   if (new Set(all.map(({ type, name }) => `${type} ${name}`)).size !== all.length) throw new Error("The copy defines something twice");
   for (const found of all) {
     if (!defined.some((object) => object.type === found.type && object.name === found.name && sameObject(found, object))) {
-      throw new Error(`The copy has a ${found.type} that is not in the schema: ${JSON.stringify(found.name)}`);
+      throw new Error(`The copy has a ${printable(String(found.type))} that is not in the schema: ${printable(JSON.stringify(found.name))}`);
     }
   }
 }
