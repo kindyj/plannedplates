@@ -162,7 +162,7 @@ export function contentSecurityPolicy(page) {
   ].join("; ");
 }
 
-export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsOrigin, visitorHeader, now = Date.now }) {
+export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsOrigin, visitorHeader, commit = null, now = Date.now }) {
   const app = express();
   app.disable("x-powered-by");
 
@@ -356,6 +356,10 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     });
     res.json({ ok: true });
   });
+
+  // Which commit is running, so that what is live can be read from the site
+  // (docs/hosting.md, "Unattended deploys").
+  api.get("/build", (req, res) => res.json({ commit }));
 
   // ---- everything below needs a session ----
 

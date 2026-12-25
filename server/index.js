@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./app.js";
+import { commit } from "./commit.js";
 import { openDb } from "./db.js";
 import { createMailer } from "./mail.js";
 import { createPricer, createSuggester } from "./suggest.js";
@@ -115,6 +116,7 @@ const app = createApp({
   webDir: join(root, "client", "dist"),
   corsOrigin: env.CORS_ORIGIN,
   visitorHeader: env.VISITOR_HEADER,
+  commit,
 });
 
 const host = env.HOST ?? (live ? "0.0.0.0" : "127.0.0.1");
