@@ -604,3 +604,48 @@ test("crushed red-pepper and ground red pepper are spices, not the vegetable", (
   assert.equal(found("ground beef", "ground beef"), true);
   assert.equal(found("beef", "1 lb ground beef"), true);
 });
+
+// Neither the vegetable nor "crushed" something else finds it; the flakes do.
+const readAsSpice = (name) => {
+  assert.equal(found("crushed tomatoes", name), false, name);
+  assert.equal(found("bell peppers", name), false, name);
+  assert.equal(found("red pepper flakes", name), true, name);
+};
+
+test("hyphenated crushed red-pepper flakes are the spice", () => {
+  for (const name of ["crushed red-pepper flakes", "crushed red-pepper-flakes", "1 tsp Crushed Red-Pepper-Flakes", "crushed red-pepper flake"]) {
+    readAsSpice(name);
+    assert.equal(found("corn flakes", name), false, name);
+  }
+  assert.equal(found("crushed red-pepper-flakes", "red pepper flakes"), true);
+});
+
+test("red pepper, ground or crushed, and ground hot red pepper are the spice", () => {
+  for (const name of ["red pepper, ground", "Red pepper, crushed", "ground hot red pepper", "1 tsp ground hot red-pepper"]) readAsSpice(name);
+});
+
+test("flakes after a ground red pepper are read with the word flakes", () => {
+  for (const name of ["ground red pepper flakes", "ground hot red pepper flakes", "crushed red-pepper flakes"]) {
+    assert.equal(found("corn flakes", name), false, name);
+    assert.equal(found("red pepper flakes", name), true, name);
+  }
+});
+
+test("red pepper alone, or with more after the comma, is still the vegetable", () => {
+  for (const name of [
+    "red pepper",
+    "roasted red peppers",
+    "hot red pepper",
+    "red pepper, ground beef",
+    "red pepper, crushed tomatoes",
+    "roasted red pepper, crushed",
+    "red pepper, sliced",
+    "ground sweet red pepper",
+    "ground hot red peppers",
+    "crushed red-peppers",
+  ]) {
+    assert.equal(found("bell peppers", name), true, name);
+  }
+  assert.equal(found("crushed tomatoes", "crushed garlic"), true);
+  assert.equal(found("ground beef", "ground beef"), true);
+});
