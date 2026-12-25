@@ -747,3 +747,47 @@ test("run-together words, other peppers and other marks are not taken for these 
   assert.equal(found("bell peppers", "ground red pepper,flakes"), false);
   readAsSpice("crushed red pepper");
 });
+
+test("an extra word inside, before or after a spice spelling is not taken into it", () => {
+  for (const name of [
+    "red bell pepper, crushed",
+    "red pepper mix, crushed",
+    "red pepper, freshly ground",
+    "ground red bell pepper",
+    "ground chopped red pepper",
+    "crushed red-bell pepper",
+  ]) {
+    stillVegetable(name);
+  }
+  assert.equal(found("sausage", "sausage crushed red-pepper"), true);
+  assert.equal(found("beef", "beef ground red pepper"), true);
+  assert.equal(found("sausage", "ground red pepper sausage"), true);
+  assert.equal(found("pieces", "crushed red-pepper pieces"), true);
+  assert.equal(found("bell peppers", "ground red pepper chili flakes"), false);
+});
+
+test("words after a spice spelling, such as to taste, do not change how it is read", () => {
+  for (const name of ["crushed red-pepper to taste", "crushed red-pepper, to taste", "ground red pepper, to taste"]) {
+    assert.equal(found("bell peppers", name), false, name);
+    assert.equal(found("red pepper flakes", name), true, name);
+  }
+  assert.equal(found("corn flakes", "ground red pepper flakes, to taste"), false);
+  assert.equal(found("corn flakes", "ground red pepper flakes to taste"), false);
+  assert.equal(found("bell peppers", "ground red pepper pieces"), false);
+  for (const name of ["red pepper, ground to taste", "red pepper, ground, to taste"]) stillVegetable(name);
+});
+
+test("each spelling keeps its own words and its own word boundary", () => {
+  for (const name of [
+    "ground red-pepper-flakes",
+    "chopped red-pepper",
+    "red pepper, chopped",
+    "red pepper, flakes",
+    "xcrushed red pepper",
+    "ground red,pepper",
+  ]) {
+    stillVegetable(name);
+  }
+  notTheSpice("hot pepper, ground");
+  assert.equal(found("red pepper flakes", "xcrushed pepper flakes"), true);
+});
