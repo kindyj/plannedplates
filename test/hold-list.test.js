@@ -57,7 +57,8 @@ before(() => {
     commits[name] = git("rev-parse", "HEAD");
   };
   commit("live", () => writeFileSync(join(repo, "server", "db.js"), "one\n"));
-  commit("same", () => writeFileSync(join(repo, "other.txt"), "other\n"));
+  // Another file of server/, which stays when db.js is gone.
+  commit("same", () => writeFileSync(join(repo, "server", "other.js"), "other\n"));
   commit("changed", () => writeFileSync(join(repo, "server", "db.js"), "two\n"));
   commit("removed", () => rmSync(join(repo, "server", "db.js")));
 });
@@ -97,6 +98,9 @@ for (const [what, answer] of [
   ["there is text after a true answer", { body: '{"recent":true}x' }],
   ["there is text after the status", { code: "200x" }],
   ["the answer holds more than the one field", { body: '{"recent":true,"other":1}' }],
+  ["the status is another success", { code: "201" }],
+  ["the answer is spaced out", { body: '{"recent": true}' }],
+  ["the answer is in capitals", { body: '{"recent":TRUE}' }],
   ["there is no answer", { body: "", code: "000", exit: "28" }],
   ["curl fails after a true answer", { exit: "18" }],
 ]) {

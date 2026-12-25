@@ -706,6 +706,14 @@ test("a restore refuses a copy without a column that was there from the start", 
   await assert.rejects(restoreBackup(path, newPath("into")), /that is not in the schema/);
 });
 
+// users and plan_entries have columns in ADDED_COLUMNS beside these.
+for (const [table, column] of [["users", "email_verified_at"], ["plan_entries", "note"]]) {
+  test(`a restore refuses a copy whose ${table} table lacks ${column}`, async () => {
+    const path = await changedCopy((db) => db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`));
+    await assert.rejects(restoreBackup(path, newPath("into")), /that is not in the schema/);
+  });
+}
+
 // The check, given what server/db.js defines with one table's statement altered.
 // SQLite itself will not read some of these from a file.
 function checkAltered(table, from, to) {
@@ -718,7 +726,7 @@ function checkAltered(table, from, to) {
 }
 
 test("the schema check reads as space what SQLite reads as space", () => {
-  for (const space of ["\t", "\n", "\r", "\f", " \v", "\f\v ", "\r\n\v ", " \ufeff"]) {
+  for (const space of ["\t", "\n", "\r", "\f", " \v", "\f\v ", "\t\v ", "\n\v ", "\r\v ", "\r\n\v ", " \ufeff", "/* a note */", " -- a note\n"]) {
     assert.doesNotThrow(() => checkAltered("users", "email TEXT NOT", `email TEXT${space}NOT`), JSON.stringify(space));
   }
 });
@@ -732,6 +740,8 @@ test("the schema check reads nothing else as space", () => {
     refused(other);
     refused(` ${other} `);
   }
+  // A byte order mark is not the start of a run of space.
+  refused(" \ufeff\v");
   // A byte order mark that ends a word is part of it.
   assert.throws(() => checkAltered("users", "email TEXT NOT", "email TEXT\ufeff NOT"), /not in the schema/);
 });
@@ -740,6 +750,16 @@ test("the schema check reads only ASCII letters the same in either case", () => 
   assert.doesNotThrow(() => checkAltered("sessions", "token_hash", "TOKEN_HASH"));
   // U+212A, the kelvin sign, is a small k to JavaScript and not to SQLite.
   assert.throws(() => checkAltered("sessions", "token_hash", "to\u212Aen_hash"), /not in the schema/);
+});
+
+test("the schema check reads a plain name the same quoted, and a quoted value as written", () => {
+  assert.doesNotThrow(() => checkAltered("sessions", "token_hash", '"TOKEN_HASH"'));
+  assert.throws(() => checkAltered("plan_entries", "DEFAULT 'main'", "DEFAULT 'Main'"), /not in the schema/);
+});
+
+test("the schema check compares what comes before a table's columns and after them", () => {
+  assert.throws(() => checkAltered("users", "CREATE TABLE users", "CREATE TABLE people"), /not in the schema/);
+  assert.throws(() => checkAltered("grocery_checks", "key)\n)", "key)\n) WITHOUT ROWID"), /not in the schema/);
 });
 
 test("the schema check refuses a column or a constraint that is there twice", () => {
