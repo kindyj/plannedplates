@@ -12,6 +12,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { AiError, createPricer, createSuggester, tidy, tidyPrices } from "../server/suggest.js";
 import { addressKey, createThrottle } from "../server/throttle.js";
 import { addColumn, openDb } from "../server/db.js";
+import { listen } from "./listen.js";
 
 // Drives the real HTTP API against an in-memory database, with email and the
 // meal planner replaced by stand-ins.
@@ -103,13 +104,7 @@ before(async () => {
     publicUrl: "http://plates.test",
     now: () => clock,
   });
-  await new Promise((resolve) => {
-    server = app.listen(0, "127.0.0.1", resolve);
-  });
-  // The server closes a connection left idle for 5 seconds. The test process
-  // can stall longer than that (database tests that block, a busy machine), and
-  // the next request then goes down a pooled connection that is already gone.
-  server.keepAliveTimeout = 0;
+  server = await listen(app);
   base = `http://127.0.0.1:${server.address().port}/api`;
 });
 
@@ -1284,9 +1279,7 @@ test("sign-in is refused after too many wrong passwords for one email", async ()
 
 test("behind a proxy, attempts are counted by the visitor the proxy names", async () => {
   const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", visitorHeader: "cf-connecting-ip" });
-  const proxied = await new Promise((resolve) => {
-    const s = app.listen(0, "127.0.0.1", () => resolve(s));
-  });
+  const proxied = await listen(app);
   const attempt = async (visitor) => {
     const response = await fetch(`http://127.0.0.1:${proxied.address().port}/api/auth/signin`, {
       method: "POST",
@@ -1306,9 +1299,7 @@ test("behind a proxy, attempts are counted by the visitor the proxy names", asyn
 
 test("behind a proxy, IPv6 visitors in one /64 share a count, and an IPv4 address written as IPv6 counts as that address", async () => {
   const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", visitorHeader: "cf-connecting-ip" });
-  const proxied = await new Promise((resolve) => {
-    const s = app.listen(0, "127.0.0.1", () => resolve(s));
-  });
+  const proxied = await listen(app);
   const attempt = async (visitor) => {
     const response = await fetch(`http://127.0.0.1:${proxied.address().port}/api/auth/signin`, {
       method: "POST",
@@ -1404,9 +1395,7 @@ for (const [where, above] of [["", "."], [", from a checkout inside a dot-folder
     writeFileSync(join(webDir, ".notes.txt"), "not for serving");
     writeFileSync(join(webDir, ".well-known", "notes"), "not for serving");
     const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", webDir });
-    const site = await new Promise((resolve) => {
-      const s = app.listen(0, "127.0.0.1", () => resolve(s));
-    });
+    const site = await listen(app);
     const get = (path) => fetch(`http://127.0.0.1:${site.address().port}${path}`);
     try {
       const manifest = await get("/manifest.json");
@@ -1442,9 +1431,7 @@ test("every response carries a Content-Security-Policy that allows only the site
   );
   writeFileSync(join(webDir, "manifest.json"), JSON.stringify({ name: "PlannedPlates" }));
   const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", webDir });
-  const site = await new Promise((resolve) => {
-    const s = app.listen(0, "127.0.0.1", () => resolve(s));
-  });
+  const site = await listen(app);
   const get = (path) => fetch(`http://127.0.0.1:${site.address().port}${path}`);
   const sha256 = (text) => `'sha256-${createHash("sha256").update(text, "utf8").digest("base64")}'`;
   const directives = (header) =>
