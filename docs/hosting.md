@@ -122,7 +122,7 @@ echo "register: $(equal 0 "$(printf '%s\n' "$titles" | sed -nE 's/.*\(#([0-9]+)\
 
 ### After a failed deploy
 
-A deploy has failed when the script stops before `Sent`, when its status is not 4, or when step 5 has not come true after 10 minutes. Then, in this order:
+A deploy has failed when the script stops before `Sent`, when its status is not 4, or when step 5 has not come true after 10 minutes. (If the script refuses because `main` moved on, nothing failed: start again from "What is live".) Then, in this order:
 
 1. Page the owner with what was seen.
 2. **One retry, only if the host did not answer**: `az` or `curl` reported a timeout or no connection, and no deploy is still running (`last deploy` starts with `true`). Run the script once more.
