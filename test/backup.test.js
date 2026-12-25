@@ -757,9 +757,12 @@ test("the schema check reads a plain name the same quoted, and a quoted value as
   assert.throws(() => checkAltered("plan_entries", "DEFAULT 'main'", "DEFAULT 'Main'"), /not in the schema/);
 });
 
-test("the schema check compares what comes before a table's columns and after them", () => {
-  assert.throws(() => checkAltered("users", "CREATE TABLE users", "CREATE TABLE people"), /not in the schema/);
-  assert.throws(() => checkAltered("grocery_checks", "key)\n)", "key)\n) WITHOUT ROWID"), /not in the schema/);
+test("the schema check refuses a copy whose table is declared differently before its columns", () => {
+  assert.throws(() => checkAltered("users", "CREATE TABLE users", "CREATE TEMP TABLE users"), /not in the schema/);
+});
+
+test("the schema check refuses a copy whose table is declared differently after its columns", () => {
+  assert.throws(() => checkAltered("users", "joined_at INTEGER NOT NULL DEFAULT 0)", "joined_at INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID"), /not in the schema/);
 });
 
 test("the schema check refuses a column or a constraint that is there twice", () => {
@@ -795,6 +798,8 @@ test("a name goes into a restore's message with its control characters written o
   // What kind of thing it is comes from the file as well.
   const objects = [{ type: "ta\u009bble", name: "spare", tbl_name: "spare", sql: null }];
   assert.throws(() => assertOnlySchema({ prepare: () => ({ all: () => objects }) }), plain("ta\\u009bble"));
+  objects[0].type = null;
+  assert.throws(() => assertOnlySchema({ prepare: () => ({ all: () => objects }) }), /that is not in the schema/);
 });
 
 test("a restore takes a copy of a database that began as an older version", async () => {

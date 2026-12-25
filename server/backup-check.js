@@ -97,7 +97,7 @@ export function assertOnlySchema(db) {
   if (new Set(all.map(({ type, name }) => `${type} ${name}`)).size !== all.length) throw new Error("The copy defines something twice");
   for (const found of all) {
     if (!defined.some((object) => object.type === found.type && object.name === found.name && sameObject(found, object))) {
-      throw new Error(`The copy has a ${printable(found.type)} that is not in the schema: ${printable(JSON.stringify(found.name))}`);
+      throw new Error(`The copy has a ${printable(String(found.type))} that is not in the schema: ${printable(JSON.stringify(found.name))}`);
     }
   }
 }

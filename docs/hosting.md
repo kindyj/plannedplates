@@ -109,15 +109,21 @@ A copy holds people's accounts and plans. Download it to a folder outside any re
 
 4. Check the copy and make it ready: `node scripts/restore-backup.js <folder>/<name> <folder>/restored`. It must end with `The copy is sound.` It writes `<folder>/restored/plannedplates.db` and prints how many rows each table has. It refuses a copy that is damaged, that holds a table, index, trigger or view `server/db.js` does not define, or whose table lacks a column that is not in `ADDED_COLUMNS` there. In the restored database `sessions` and `email_tokens` are empty and every invitation is closed: everyone signs in again, and an emailed link or an invitation has to be sent again.
 
-   **A later schema change can make this step refuse an earlier copy** (`Not restored: ... that is not in the schema`), for example after an index has been changed. Then run the restore script from the commit that was live when the copy was taken, in a new folder for each commit tried. It needs no `npm ci`:
+   **A later schema change can make this step refuse an earlier copy** (`Not restored: ... that is not in the schema`), for example after an index has been changed. First confirm that such a change explains the refusal. Take the last commit on `main` before the copy, and read what changed in `server/db.js` since:
 
    ```bash
    OLD=$(git log -1 --format=%H --until='<when Azure received the copy, as step 2 lists it>' origin/main)
+   git diff "$OLD" origin/main -- server/db.js
+   ```
+
+   Go on only if a change there touched the table or index that the refusal names. Then run the restore script as it was at `OLD`, in a new folder for each commit tried. It needs no `npm ci`:
+
+   ```bash
    mkdir <folder>/old-$OLD && git archive "$OLD" | tar -x -C <folder>/old-$OLD &&
      node <folder>/old-$OLD/scripts/restore-backup.js <folder>/<name> <folder>/restored
    ```
 
-   `OLD` is the last commit on `main` before the copy. The commit that was live can be an earlier one, because a merge is not live until it is deployed: if this one refuses the copy too, set `OLD` to an earlier one, for example `OLD=$(git rev-parse "$OLD~1")`, and run the last command again (`a5fedc5` is the first that has the script). Then go on with step 5 as written, on the current code. Tried locally on 2026-12-25 with a made-up database: after an index was changed in a scratch checkout, its restore script refused an earlier copy, the script from `a5fedc5` accepted it, and the changed server started on the result. A second try was made the same way: a first `OLD` whose script refused the copy, then the commit before it, which accepted it. Not tried on the host.
+   The commit that was live can be earlier than `OLD`, because a merge is not live until it is deployed. If the diff shows no such change, or this script refuses too, set `OLD` to an earlier one, for example `OLD=$(git rev-parse "$OLD~1")`, and read the diff again before running anything (`a5fedc5` is the first that has the script). **If no change to `server/db.js` explains the refusal, do not use the copy.** Once it is restored, go on with step 5 as written, on the current code. Tried locally on 2026-12-25 with a made-up database, not on the host: after an index was changed in a scratch clone, the current restore script refused an earlier copy; a first `OLD` after the change showed no change to that index and its script refused too; the diff from the commit before it showed the change, its script accepted the copy, and the changed server started on the result.
 5. Run the server on it: `PORT=3055 DATA_DIR=<folder>/restored PUBLIC_URL=http://localhost:3055 FAKE_MAIL=1 FAKE_AI=1 SQLITE_JOURNAL=DELETE node server/index.js`. From another shell, `curl -s -o /dev/null -w "%{http_code}" http://localhost:3055/api/me` must print 401. Stop the server.
 
 **That much is a trial restore, and it does not touch the live site.** To put the copy on the live site, which is the owner's to decide, go on. Everything is then as it was when the copy was taken: what people did after that is not in it. **These come back too, and are put right by hand:**
