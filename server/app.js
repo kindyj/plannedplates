@@ -271,6 +271,11 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
 
   // ---- signed-out routes ----
 
+  // Whether the database was copied off the host in the last two days, and
+  // nothing else. Anything but a known recent copy answers false.
+  // server/index.js puts the backups in app.locals.
+  api.get("/backup", (req, res) => res.json({ recent: app.locals.backups?.recent() === true }));
+
   api.post("/auth/signup", async (req, res) => {
     limitAddress(req);
     const body = parse(z.object({ email, password }), req.body);

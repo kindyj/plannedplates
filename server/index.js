@@ -5,6 +5,7 @@ import { createApp } from "./app.js";
 import { openDb } from "./db.js";
 import { createMailer } from "./mail.js";
 import { createPricer, createSuggester } from "./suggest.js";
+import { createBackups, createBlobStore } from "./backup.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const env = process.env;
@@ -121,3 +122,16 @@ const host = env.HOST ?? (live ? "0.0.0.0" : "127.0.0.1");
 const server = app.listen(port, host, () => console.log(`PlannedPlates is listening on http://${host}:${port}`));
 const stopTidying = app.startTidying();
 server.on("close", stopTidying);
+
+// The host sets IDENTITY_ENDPOINT and IDENTITY_HEADER itself once the web app
+// has a managed identity.
+const containerUrl = env.BACKUP_CONTAINER_URL;
+const backups = createBackups({
+  db,
+  store: containerUrl
+    ? createBlobStore({ containerUrl, identityEndpoint: env.IDENTITY_ENDPOINT, identityHeader: env.IDENTITY_HEADER })
+    : null,
+});
+app.locals.backups = backups;
+// On the live site a missing setting is reported every hour; locally it is normal.
+if (live || containerUrl) server.on("close", backups.start());
