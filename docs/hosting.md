@@ -107,7 +107,17 @@ A copy holds people's accounts and plans. Download it to a folder outside any re
 
    Then put the lock back with the command under "Setting it up".
 
-4. Check the copy and make it ready: `node scripts/restore-backup.js <folder>/<name> <folder>/restored`. It must end with `The copy is sound.` It writes `<folder>/restored/plannedplates.db` and prints how many rows each table has. It refuses a copy that is damaged or that holds a table, index, trigger or view `server/db.js` does not define. In the restored database `sessions` and `email_tokens` are empty and every invitation is closed: everyone signs in again, and an emailed link or an invitation has to be sent again.
+4. Check the copy and make it ready: `node scripts/restore-backup.js <folder>/<name> <folder>/restored`. It must end with `The copy is sound.` It writes `<folder>/restored/plannedplates.db` and prints how many rows each table has. It refuses a copy that is damaged, that holds a table, index, trigger or view `server/db.js` does not define, or whose table lacks a column that is not in `ADDED_COLUMNS` there. In the restored database `sessions` and `email_tokens` are empty and every invitation is closed: everyone signs in again, and an emailed link or an invitation has to be sent again.
+
+   **A later schema change can make this step refuse an earlier copy** (`Not restored: ... that is not in the schema`), for example after an index has been changed. Then run the restore script from the commit that was live when the copy was taken, in a folder of its own. It needs no `npm ci`:
+
+   ```bash
+   OLD=$(git log -1 --format=%H --until='<when Azure received the copy, as step 2 lists it>' origin/main)
+   mkdir <folder>/old && git archive "$OLD" | tar -x -C <folder>/old
+   node <folder>/old/scripts/restore-backup.js <folder>/<name> <folder>/restored
+   ```
+
+   `OLD` is the last commit on `main` before the copy. The commit that was live can be an earlier one, because a merge is not live until it is deployed: if this one refuses the copy too, try an earlier one (`a5fedc5` is the first that has the script). Then go on with step 5 as written, on the current code. Tried locally on 2026-12-25 with a made-up database: after an index was changed in a scratch checkout, its restore script refused an earlier copy, the script from `a5fedc5` accepted it, and the changed server started on the result. Not tried on the host.
 5. Run the server on it: `PORT=3055 DATA_DIR=<folder>/restored PUBLIC_URL=http://localhost:3055 FAKE_MAIL=1 FAKE_AI=1 SQLITE_JOURNAL=DELETE node server/index.js`. From another shell, `curl -s -o /dev/null -w "%{http_code}" http://localhost:3055/api/me` must print 401. Stop the server.
 
 **That much is a trial restore, and it does not touch the live site.** To put the copy on the live site, which is the owner's to decide, go on. Everything is then as it was when the copy was taken: what people did after that is not in it. **These come back too, and are put right by hand:**
@@ -211,7 +221,7 @@ It must print `may deploy`. Anything else is a hold: the manager does not deploy
 | `settings` | What may need a new app setting or a change in Azure: any change under `azure/` or to a `.env` file or `.env.example`; a changed line anywhere that names `env` (Markdown and lockfiles aside); a changed line of `server/index.js`, where settings are read, that has a name in capitals; `engines` in the root `package.json`, because the Node version is set on the host. |
 | `deploy` | What decides what is checked, sent and started: `scripts/`, `.github/`, `server/commit.js`, any `.gitattributes`, `.deployment`, `build.env`, `.npmrc` or `.nvmrc`, and `scripts` in the root `package.json`. |
 | `rules` | Any change to this section, "Unattended deploys". |
-| `data` | Any change to `server/db.js`, which runs on the live database as the server starts. Nothing here can show that a recent backup exists, so this holds every time. The owner takes the entry out once backups are in place (issue #2). |
+| `data` | A change to `server/db.js`, which runs on the live database as the server starts, unless `/api/backup` on the live site says a recent backup exists, by the comparison under "Is there a recent backup?". Any other answer, another status, no answer or an error holds. |
 | `merged` | A commit that GitHub does not show as the merge of a pull request of this repository into `main`. One merged moments ago may not be linked yet: it holds, and clears on a later run. |
 | `register` | A pull request whose number is in the "Revisit when" column of the private register (see `CLAUDE.md`). It is read from GitHub, not from a copy on disk. |
 
@@ -240,7 +250,12 @@ deploy() {
     same_package scripts
 }
 rules() { local a b; a=$(section "$LIVE") && b=$(section "$MAIN") && [ -n "$a" ] && [ "$a" = "$b" ]; }
-data() { present server/db.js && unchanged -- server/db.js; }
+data() {
+  local db answer
+  present server/db.js && db=$(changed -- server/db.js) || return 1
+  [ -z "$db" ] && return 0
+  answer=$(curl -sS --max-time 60 -w ' %{http_code}' https://plannedplates.com/api/backup) && [ "$answer" = '{"recent":true} 200' ]
+}
 pulls=""
 merged() {
   local commit number
