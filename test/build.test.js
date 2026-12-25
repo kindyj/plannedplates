@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
-import { createServer } from "node:net";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -9,19 +9,17 @@ import { fileURLToPath } from "node:url";
 import { createApp } from "../server/app.js";
 import { commit } from "../server/commit.js";
 import { openDb } from "../server/db.js";
+import { listen } from "./listen.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const git = (...args) => execFileSync("git", ["-C", root, ...args], { maxBuffer: 1 << 28 });
 
-const freePort = () =>
-  new Promise((done, fail) => {
-    const probe = createServer();
-    probe.once("error", fail);
-    probe.listen(0, "127.0.0.1", () => {
-      const { port } = probe.address();
-      probe.close(() => done(port));
-    });
-  });
+async function freePort() {
+  const probe = await listen({ listen: (...args) => createServer((req, res) => res.end()).listen(...args) });
+  const { port } = probe.address();
+  await new Promise((done) => probe.close(done));
+  return port;
+}
 
 // Starts the server in `dir` as the host does, and gives what GET /api/build answers.
 async function buildReportedBy(dir) {
@@ -71,9 +69,7 @@ test("the build is read without signing in and is never cached", async () => {
   const id = "0123456789abcdef0123456789abcdef01234567";
   const db = openDb(":memory:");
   const app = createApp({ db, mailer: { send: async () => {} }, publicUrl: "http://plates.test", commit: id });
-  const site = await new Promise((done) => {
-    const s = app.listen(0, "127.0.0.1", () => done(s));
-  });
+  const site = await listen(app);
   try {
     const answer = await fetch(`http://127.0.0.1:${site.address().port}/api/build`);
     assert.equal(answer.status, 200);
