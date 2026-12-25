@@ -16,6 +16,12 @@ const CONDITION = readFileSync(join(root, "azure", "backup-role-condition.txt"),
 // On Windows a plain "bash" can be the Linux subsystem's; Git's own is wanted.
 const bash = process.platform === "win32" ? resolve(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "../../../bin/bash.exe") : "bash";
 
+// What the script reads of a role: its name, how many permission blocks it has,
+// and its actions, not-actions, data actions and not-data-actions.
+const BLOBS = "Microsoft.Storage/storageAccounts/blobServices/containers/blobs";
+const ROLE = `PlannedPlates backup writer\t1\t\t\t${BLOBS}/add/action,${BLOBS}/read\t`;
+const ROLE_ID = "22222222-2222-2222-2222-222222222222";
+
 // The stand-in writes each call down, one argument to a line, and answers from
 // variables the test sets. FAIL names a call that fails.
 const AZ = `#!/usr/bin/env bash
@@ -26,10 +32,12 @@ case "$*" in
   "storage account list"*) printf '%s' "\${EXISTING-}" ;;
   "storage account show"*allowSharedKeyAccess*) echo "\${CLOSED-true}" ;;
   "storage account show"*) while [ "$1" != -n ]; do shift; done; echo "\${ID-/subscriptions/${SUB}/resourcegroups/plannedplates/providers/Microsoft.Storage/storageAccounts/$2}" ;;
-  "role definition list"*) printf '%s' "\${ROLE_THERE-}" ;;
+  "role definition list"*"[?roleName=="*) printf '%s' "\${ROLE_THERE-}" ;;
+  "role definition list"*"[?name=='${ROLE_ID}']"*) printf '%s\\n' "$HELD_ROLE" ;;
   "webapp identity assign"*) echo "11111111-1111-1111-1111-111111111111" ;;
   "role assignment create"*) touch "$CALLS.assigned" ;;
   "role assignment list"*length*) if [ -n "\${ASSIGNED-}" ]; then echo "$ASSIGNED"; elif [ -e "$CALLS.assigned" ]; then echo 1; else echo 0; fi ;;
+  "role assignment list"*roleDefinitionId*) echo "/subscriptions/${SUB}/providers/Microsoft.Authorization/roleDefinitions/${ROLE_ID}" ;;
   "role assignment list"*) printf '%s\\n' "$FOUND_CONDITION" ;;
   "webapp log deployment list"*) echo "\${DEPLOYED-true}" ;;
 esac
@@ -52,7 +60,7 @@ function run(args = [], env = {}) {
   const pathName = Object.keys(process.env).find((name) => name.toUpperCase() === "PATH");
   const done = spawnSync(bash, [join(root, "scripts", "setup-backups.sh").replaceAll("\\", "/"), ...args], {
     encoding: "utf8",
-    env: { ...process.env, [pathName]: dir + delimiter + process.env[pathName], CALLS: calls.replaceAll("\\", "/"), FOUND_CONDITION: CONDITION, ...env },
+    env: { ...process.env, [pathName]: dir + delimiter + process.env[pathName], CALLS: calls.replaceAll("\\", "/"), FOUND_CONDITION: CONDITION, HELD_ROLE: ROLE, ...env },
   });
   const made = existsSync(calls) ? readFileSync(calls, "utf8").split("--end--\n").slice(0, -1).map((call) => call.split("\n").slice(0, -1)) : [];
   return { code: done.status, said: done.stdout + done.stderr, made };
@@ -121,6 +129,9 @@ for (const [what, env, reason] of [
   ["the storage account is in another resource group", { ID: `/subscriptions/${SUB}/resourceGroups/other/providers/Microsoft.Storage/storageAccounts/x` }, /not in the resource group/],
   ["the storage account accepts keys or public access", { CLOSED: "false" }, /accepts keys or public access/],
   ["the app's role has no condition", { FOUND_CONDITION: "" }, /exactly one role/],
+  ["the app's role has another name", { HELD_ROLE: ROLE.replace("writer", "reader") }, /is not the one in/],
+  ["the app's role allows more on the data", { HELD_ROLE: ROLE.replace(`${BLOBS}/read`, `${BLOBS}/delete,${BLOBS}/read`) }, /is not the one in/],
+  ["the app's role is not a custom one", { HELD_ROLE: "" }, /is not the one in/],
   ["the app holds a second role", { ASSIGNED: "2" }, /exactly one role/],
   ["a deploy is running", { DEPLOYED: "false" }, /a deploy is running/],
 ]) {
@@ -133,11 +144,28 @@ for (const [what, env, reason] of [
 }
 
 test("a second run carries on with the same account and role", () => {
-  const { code, made } = run([], { EXISTING: "ppbackups0123456789ab", ROLE_THERE: "there", ASSIGNED: "1" });
+  const { code, made } = run([], { EXISTING: "ppbackups0123456789ab", ROLE_THERE: ROLE, ASSIGNED: "1" });
   assert.equal(code, 0);
   const list = changes(made).join("\n");
   assert.match(list, /storage account create -g plannedplates -n ppbackups0123456789ab /);
   assert.doesNotMatch(list, /role (definition|assignment) create/);
+});
+
+test("a role of the same name that differs stops the setup before anything changes", () => {
+  for (const other of [
+    ROLE.replace("\t1\t\t", "\t1\tMicrosoft.Storage/storageAccounts/read\t"),
+    ROLE.replace(`${BLOBS}/read`, `${BLOBS}/read,${BLOBS}/write`),
+    ROLE.replace("\t1\t", "\t2\t"),
+    `${ROLE}\n${ROLE}`,
+  ]) {
+    for (const args of [[], ["--dry-run"]]) {
+      rmSync(calls, { force: true });
+      const { code, said, made } = run(args, { ROLE_THERE: other });
+      assert.equal(code, 1);
+      assert.match(said, /differs from azure\/backup-role\.json/);
+      assert.deepEqual(changes(made), []);
+    }
+  }
 });
 
 test("two tagged accounts, and an unknown argument, stop the setup before anything changes", () => {

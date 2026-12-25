@@ -2,15 +2,18 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import * as sqlite from "node:sqlite";
 import { after, before, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createApp } from "../server/app.js";
-import { createBackups, createBlobStore, restoreBackup, snapshot } from "../server/backup.js";
+import { closeAccess, createBackups, createBlobStore, restoreBackup, snapshot } from "../server/backup.js";
 import { openDb } from "../server/db.js";
+import { openDb as openDbBefore } from "./db-before-autoincrement.js";
 
 // Everything here talks to a stand-in for the host's token service and for
 // Azure Blob Storage, on this machine. Nothing calls Azure.
@@ -22,6 +25,7 @@ const TOKEN = "stand-in-token";
 const HEADER = "stand-in-identity-header";
 
 let dir;
+let copies; // where the copies are made, in place of the system's temporary folder
 let site;
 let base;
 let store;
@@ -88,6 +92,8 @@ async function standIn(req, res) {
 
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), "plates-backup-test-"));
+  copies = join(dir, "copies");
+  mkdirSync(copies);
   site = await listen(standIn);
   base = `http://127.0.0.1:${site.address().port}`;
   store = createBlobStore({ containerUrl: `${base}/backups`, identityEndpoint: `${base}/token`, identityHeader: HEADER });
@@ -102,7 +108,9 @@ after(async () => {
   for (const db of opened) if (db.isOpen ?? true) try { db.close(); } catch { /* closed by its test */ }
   site.closeAllConnections();
   await new Promise((done) => site.close(done));
+  const left = readdirSync(copies);
   rmSync(dir, { recursive: true, force: true });
+  assert.deepEqual(left, [], "every copy was removed");
 });
 
 let files = 0;
@@ -140,6 +148,7 @@ function fill(db) {
     db.prepare("INSERT INTO plan_entries (household_id, date, slot, recipe_id, title) VALUES (?, '2026-12-25', 'dinner', ?, 'Soup')").run(id, id);
     db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, 9999999999999)").run(`session${id}`, id);
     db.prepare("INSERT INTO email_tokens (token_hash, user_id, kind, expires_at) VALUES (?, ?, 'reset', 9999999999999)").run(`link${id}`, id);
+    db.prepare("INSERT INTO invitations (token_hash, household_id, invited_by, email, created_at, expires_at, closed) VALUES (?, ?, ?, ?, 1, 9999999999999, ?)").run(`invitation${id}`, id, id, `guest${id}@example.com`, id === 3 ? 1 : 0);
     db.prepare("INSERT INTO ai_calls (household_id, user_id, utc_day) VALUES (?, ?, '2026-12-25')").run(id, id);
   }
   db.exec("COMMIT");
@@ -156,7 +165,7 @@ function backupsOf(db, over = {}) {
   const clock = { now: START };
   azureNow = () => clock.now;
   const logged = [];
-  const backups = createBackups({ db, store, now: () => clock.now, log: (...words) => logged.push(words.join(" ")), ...over });
+  const backups = createBackups({ db, store, now: () => clock.now, log: (...words) => logged.push(words.join(" ")), tmp: copies, ...over });
   return { backups, clock, logged };
 }
 
@@ -167,9 +176,10 @@ for (const journal of ["DELETE", "WAL"]) {
     await backups.check();
     assert.deepEqual(logged, []);
     assert.deepEqual([...blobs.keys()], ["plannedplates-20261225T060000Z.db"]);
-    const { sessions, email_tokens: links, ...asCopied } = everything(db);
+    const { sessions, email_tokens: links, invitations, ...asCopied } = everything(db);
     assert.equal(sessions.rows.length, 3);
     assert.equal(links.rows.length, 3);
+    assert.deepEqual(invitations.rows.map(({ closed }) => closed), [0, 0, 1]);
     // What happens after the copy is not in it.
     db.exec("DELETE FROM users WHERE id = 1");
 
@@ -180,8 +190,13 @@ for (const journal of ["DELETE", "WAL"]) {
     assert.equal(rows.recipes, 3);
     const restored = track(new sqlite.DatabaseSync(path));
     assert.equal(restored.prepare("PRAGMA journal_mode").get().journal_mode, "delete");
-    // Everything is as it was, except that nobody is signed in and no emailed link works.
-    const expected = { ...asCopied, sessions: { ...sessions, rows: [] }, email_tokens: { ...links, rows: [] } };
+    // Everything is as it was, except that nobody is signed in and no emailed link or invitation works.
+    const expected = {
+      ...asCopied,
+      sessions: { ...sessions, rows: [] },
+      email_tokens: { ...links, rows: [] },
+      invitations: { ...invitations, rows: invitations.rows.map((row) => ({ ...row, closed: 1 })) },
+    };
     assert.deepEqual(everything(restored), expected);
     assert.equal(rows.sessions, 0);
     restored.close();
@@ -211,6 +226,65 @@ for (const [how, backup] of [["VACUUM INTO", null], ["the backup API", sqlite.ba
     copy.close();
   });
 }
+
+test("a copy started while a transaction is open is started again once it is over", { skip: !sqlite.backup && "this Node has no sqlite.backup" }, async () => {
+  const db = filled("DELETE");
+  const path = newPath("copy.db");
+  db.exec("BEGIN IMMEDIATE");
+  db.exec("INSERT INTO households (id) VALUES (50)");
+  const refusals = [];
+  await snapshot(db, path, async (...args) => {
+    try {
+      return await sqlite.backup(...args);
+    } catch (err) {
+      refusals.push([err.code, err.errcode]);
+      db.exec("COMMIT");
+      throw err;
+    }
+  });
+  assert.deepEqual(refusals, [["ERR_SQLITE_ERROR", 0]]);
+  const copy = track(new sqlite.DatabaseSync(path));
+  assert.equal(copy.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+  assert.equal(copy.prepare("SELECT count(*) AS n FROM households WHERE id = 50").get().n, 1);
+  copy.close();
+});
+
+test("a copy is not started again for ever, nor after any other error", async () => {
+  let tries = 0;
+  const failing = (errcode) => async () => {
+    tries++;
+    throw Object.assign(new Error("not an error"), { code: "ERR_SQLITE_ERROR", errcode });
+  };
+  await assert.rejects(snapshot(null, "", failing(0)), /busy each time/);
+  assert.equal(tries, 10);
+  tries = 0;
+  await assert.rejects(snapshot(null, "", failing(13)), /not an error/);
+  assert.equal(tries, 1);
+});
+
+test("a copy that never finishes is reported, and no second one is started beside it", async () => {
+  let finish;
+  let started = 0;
+  const copyTo = () => {
+    started++;
+    return new Promise((done, fail) => (finish = fail));
+  };
+  const { backups, logged } = backupsOf(filled("DELETE"), { copyTo, limit: 500 });
+  await backups.check();
+  assert.deepEqual(logged.map((line) => line.split(":")[0]), ["backup failed", "NO RECENT BACKUP"]);
+  assert.match(logged[0], /not over in the time allowed/);
+  await until(() => started);
+  await backups.check();
+  assert.equal(started, 1);
+  assert.match(logged.at(-1), /^NO RECENT BACKUP/);
+  finish(new Error("stopped"));
+  await until(() => !readdirSync(copies).length);
+  backups.check();
+  await until(() => started === 2);
+  assert.equal(started, 2, "the next one starts once the first is over");
+  finish(new Error("stopped"));
+  await until(() => !readdirSync(copies).length);
+});
 
 test("a copy is taken once a day, whatever restarts in between", async () => {
   const db = filled("DELETE");
@@ -257,16 +331,49 @@ test("two checks at once take one copy, and nothing is left in the temporary fol
 
 test("what a stopped process left in the temporary folder is removed, and nothing else", async () => {
   const tmp = newPath("tmp");
-  const [stale, underWay, other] = ["plannedplates-backup-old", "plannedplates-backup-new", "something-else"].map((name) => join(tmp, name));
-  for (const path of [stale, underWay, other]) {
+  const folder = (name) => join(tmp, name);
+  const stale = folder("plannedplates-backup-aB3xY9");
+  const underWay = folder("plannedplates-backup-Zz00aa");
+  const others = ["something-else", "plannedplates-backup-notes", "plannedplates-backup-longer1", "plannedplates-backup-a_b-c1", "my-plannedplates-backup-aB3xY9"].map(folder);
+  for (const path of [stale, underWay, ...others]) {
     mkdirSync(path, { recursive: true });
     writeFileSync(join(path, "copy.db"), "part of a copy");
   }
+  const file = folder("plannedplates-backup-aFile1");
+  writeFileSync(file, "a plain file");
   const twoHoursAgo = Date.now() / 1000 - 7200;
-  for (const path of [stale, other]) utimesSync(path, twoHoursAgo, twoHoursAgo);
+  for (const path of [stale, file, ...others]) utimesSync(path, twoHoursAgo, twoHoursAgo);
   const { backups, logged } = backupsOf(filled("DELETE"), { tmp });
   await backups.check();
-  assert.deepEqual([stale, underWay, other].map((path) => existsSync(path)), [false, true, true]);
+  assert.equal(existsSync(stale), false);
+  for (const path of [underWay, file, ...others]) assert.equal(existsSync(path), true, path);
+  assert.deepEqual(logged, []);
+});
+
+test("a folder that goes while the temporary folder is being tidied does not stop the tidying", async (t) => {
+  const tmp = newPath("tmp");
+  const [gone, stale] = ["plannedplates-backup-aaaaaa", "plannedplates-backup-bbbbbb"].map((name) => join(tmp, name));
+  const twoHoursAgo = Date.now() / 1000 - 7200;
+  for (const path of [gone, stale]) {
+    mkdirSync(path, { recursive: true });
+    utimesSync(path, twoHoursAgo, twoHoursAgo);
+  }
+  const { backups, logged } = backupsOf(filled("DELETE"), { tmp });
+  const { readdir } = fsPromises;
+  t.mock.method(fsPromises, "readdir", async (path, ...rest) => {
+    const found = await readdir(path, ...rest);
+    if (path === tmp) rmSync(gone, { recursive: true, force: true });
+    return found;
+  });
+  syncBuiltinESMExports();
+  try {
+    await backups.check();
+    assert.ok(fsPromises.readdir.mock.callCount() > 0);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(existsSync(stale), false);
   assert.deepEqual(logged, []);
 });
 
@@ -347,11 +454,21 @@ test("the server sends a copy when it starts", async () => {
   const served = newPath("served");
   mkdirSync(served);
   filled("DELETE", join(served, "plannedplates.db")).close();
+  const free = await listen(() => {});
+  const { port } = free.address();
+  await new Promise((done) => free.close(done));
+  // The server is stopped while it may still be tidying up, so what it leaves
+  // is in a folder of the test's own.
+  const tmp = newPath("tmp");
+  mkdirSync(tmp);
   const child = spawn(process.execPath, ["server/index.js"], {
     cwd: root,
     env: {
       ...process.env,
-      PORT: "0",
+      PORT: String(port),
+      TMPDIR: tmp,
+      TEMP: tmp,
+      TMP: tmp,
       HOST: "127.0.0.1",
       PUBLIC_URL: "http://plates.test",
       DATA_DIR: served,
@@ -375,6 +492,13 @@ test("the server sends a copy when it starts", async () => {
     writeFileSync(download, bytes);
     assert.match(name, /^plannedplates-\d{8}T\d{6}Z\.db$/);
     assert.equal((await restoreBackup(download, newPath("restored"))).rows.users, 3);
+    // Storage has the copy a moment before the server has its answer.
+    let read;
+    for (let tries = 0; read !== '{"recent":true}' && tries < 200; tries++) {
+      read = await (await fetch(`http://127.0.0.1:${port}/api/backup`)).text();
+      await new Promise((done) => setTimeout(done, 50));
+    }
+    assert.equal(read, '{"recent":true}');
   } finally {
     child.kill();
     await exited;
@@ -450,6 +574,25 @@ test("the log never holds the token or the identity header", async () => {
   assert.ok(logged.length >= 12);
   assert.ok(!logged.join("\n").includes(TOKEN));
   assert.ok(!logged.join("\n").includes(HEADER));
+});
+
+test("no error holds a token, even one that cannot be sent", async () => {
+  let answer;
+  const host = await listen((req, res) => res.end(answer));
+  const identityEndpoint = `http://127.0.0.1:${host.address().port}/token`;
+  const odd = createBlobStore({ containerUrl: `${base}/backups`, identityEndpoint, identityHeader: HEADER });
+  const file = newPath("a.db");
+  writeFileSync(file, "a copy");
+  try {
+    for (answer of [JSON.stringify({ access_token: "secret-part\nsecret-rest" }), "secret-part, not JSON", '{"other":"secret-part"}']) {
+      for (const call of [() => odd.list("plannedplates-"), () => odd.put(NAME, file), () => odd.readStatus(NAME)]) {
+        await assert.rejects(call, (err) => !/secret/.test(`${err.stack} ${err.cause}`));
+      }
+    }
+  } finally {
+    host.closeAllConnections();
+    host.close();
+  }
 });
 
 test("a database cut to nothing while the app has it open is not sent to storage as a backup", async () => {
@@ -535,30 +678,91 @@ test("a restore that fails part way through reading the copy leaves nothing behi
   assert.deepEqual(readdirSync(into), []);
 });
 
-test("a restore puts no table name from the copy into a statement, and takes a copy from before a table was added", async () => {
-  const path = newPath("names.db");
+// A copy with a change made to it, at the path returned.
+async function changedCopy(change) {
+  const path = newPath("changed.db");
   await snapshot(filled("DELETE"), path);
   const db = track(new sqlite.DatabaseSync(path));
-  const hostile = 'x"; DROP TABLE users; --';
-  db.exec(`CREATE TABLE "${hostile.replaceAll('"', '""')}" (a)`);
-  db.exec("DROP TABLE staple_weeks");
+  change(db);
   db.close();
-  const { path: restored, rows } = await restoreBackup(path, newPath("into"));
+  return path;
+}
+
+test("a restore takes a copy from before a table, an index or a column was added", async () => {
+  const { rows } = await restoreBackup(
+    await changedCopy((db) => db.exec("DROP TABLE staple_weeks; DROP INDEX invitations_sender; ALTER TABLE recipes DROP COLUMN steps")),
+    newPath("into"),
+  );
   assert.equal(rows.users, 3);
-  assert.ok(!(hostile in rows) && !("staple_weeks" in rows));
-  const after = track(new sqlite.DatabaseSync(restored));
-  assert.equal(after.prepare("SELECT count(*) AS n FROM users").get().n, 3);
-  after.close();
+  assert.ok(!("staple_weeks" in rows));
 });
 
-test("a restore refuses a copy whose index does not match its table", async () => {
-  const path = newPath("index.db");
-  await snapshot(filled("DELETE"), path);
-  const db = track(new sqlite.DatabaseSync(path));
-  // The index keeps the entries made for household_id and is now said to be on another column.
+test("a restore takes a copy of a database that began as an older version", async () => {
+  const path = newPath("older.db");
+  openDbBefore(path, "DELETE").close();
+  const db = track(openDb(path, "DELETE"));
+  const copy = newPath("copy.db");
+  await snapshot(db, copy);
+  assert.equal((await restoreBackup(copy, newPath("into"))).rows.users, 0);
+});
+
+const SPARE = "CREATE TRIGGER spare AFTER DELETE ON sessions BEGIN INSERT INTO sessions VALUES (old.token_hash, old.user_id, old.expires_at); END";
+const rewrite = (sql) => (db) => {
   db.exec("PRAGMA writable_schema = ON");
-  db.exec("UPDATE sqlite_master SET sql = 'CREATE INDEX recipes_household ON recipes(title)' WHERE name = 'recipes_household'");
-  db.close();
+  db.exec(sql);
+};
+for (const [what, change] of [
+  ["a table", (db) => db.exec('CREATE TABLE "x""; DROP TABLE users; --" (a)')],
+  ["a view", (db) => db.exec("CREATE VIEW everyone AS SELECT * FROM users")],
+  ["an index", (db) => db.exec("CREATE INDEX extra ON users(created_at)")],
+  ["a trigger", (db) => db.exec(SPARE)],
+  [
+    "a trigger renamed to look like SQLite's own",
+    (db) => {
+      db.exec(SPARE);
+      rewrite("UPDATE sqlite_schema SET name = 'sqlite_spare', sql = replace(sql, 'spare', 'sqlite_spare') WHERE name = 'spare'")(db);
+    },
+  ],
+  [
+    "a trigger with the name of a table",
+    (db) => {
+      db.exec(SPARE);
+      rewrite("UPDATE sqlite_schema SET name = 'sessions', sql = replace(sql, 'spare', 'sessions') WHERE name = 'spare'")(db);
+    },
+  ],
+  ["another column", (db) => db.exec("ALTER TABLE users ADD COLUMN extra TEXT")],
+  ["another default", rewrite("UPDATE sqlite_schema SET sql = replace(sql, 'closed INTEGER NOT NULL DEFAULT 0', 'closed INTEGER NOT NULL DEFAULT 1') WHERE name = 'invitations'")],
+  ["an index on another column", rewrite("UPDATE sqlite_schema SET sql = 'CREATE INDEX recipes_household ON recipes(title)' WHERE name = 'recipes_household'")],
+]) {
+  test(`a restore refuses a copy with ${what} the schema does not define`, async () => {
+    const path = await changedCopy(change);
+    const into = newPath("into");
+    await assert.rejects(restoreBackup(path, into), /that is not in the schema/);
+    assert.deepEqual(readdirSync(into), []);
+  });
+}
+
+for (const [what, trigger] of [
+  ["a session", "BEFORE DELETE ON sessions"],
+  ["an emailed link", "BEFORE DELETE ON email_tokens"],
+  ["an open invitation", "BEFORE UPDATE ON invitations"],
+]) {
+  test(`a restore does not go on when ${what} is still there`, () => {
+    const db = filled("DELETE");
+    db.exec(`CREATE TRIGGER keep ${trigger} BEGIN SELECT RAISE(IGNORE); END`);
+    assert.throws(() => closeAccess(db), /still has a session, an email link or an open invitation/);
+  });
+}
+
+test("a restore refuses a copy whose index does not match its table", async () => {
+  const say = (column) => rewrite(`UPDATE sqlite_schema SET sql = 'CREATE INDEX recipes_household ON recipes(${column})' WHERE name = 'recipes_household'`);
+  // A row put in while the index is said to be on another column.
+  const path = await changedCopy(say("title"));
+  for (const change of [(db) => db.exec("INSERT INTO recipes (household_id, title) VALUES (1, 'Stew')"), say("household_id")]) {
+    const db = track(new sqlite.DatabaseSync(path));
+    change(db);
+    db.close();
+  }
   await assert.rejects(restoreBackup(path, newPath("into")), /The copy is damaged/);
 });
 

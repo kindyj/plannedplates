@@ -26,9 +26,9 @@ The app sends a copy of its database to Azure Blob Storage once a day, and Azure
 - **Where:** the private container `backups` in a storage account of its own, in resource group `plannedplates` and in another region (East US 2) than the app. The setup script makes the account's name up and tags the account `use=database-backups`, which is how to find it. A copy is named by the UTC time it was taken: `plannedplates-20261225T060000Z.db`.
 - **When:** the app looks at the container as it starts and every hour after that, and takes a copy when the newest is a day old. A restart or a deploy neither skips a day nor adds a copy.
 - **How:** SQLite's backup API copies the database while it is in use, a worker thread checks that the copy is undamaged and has every table, and only then is it sent. What a stopped copy left in the temporary folder is removed an hour or more later.
-- **What it costs the site:** one pause a day, at the end of the copy, while the disk takes in the last of it. Under constant writes on a desktop PC (2026-12-25, Node 22.24.0) the longest was about 0.03 s for a 2 MB database, 0.1 s for 10 MB and 0.4 to 1.7 s for 62 MB. It has not been measured on the host.
-- **Access:** the web app's managed identity, with a role on that container alone (`azure/backup-role.json`) and a condition on it (`azure/backup-role-condition.txt`). The app may add a copy and list the copies, and nothing more. There is no key, and the account refuses key access.
-- **How long:** `azure/backup-retention.json` deletes everything in the account 30 days after it was made. Azure applies it about once a day, so a copy goes within a day or so of that. **Leave blob soft delete off:** it keeps what the rule has deleted.
+- **What it costs the site:** the daily copy briefly pauses writes.
+- **Access:** the web app's managed identity, with a role on that container alone (`azure/backup-role.json`) and a condition on it (`azure/backup-role-condition.txt`). Together they let the app add a blob to the container and list what is in it, and a download is refused. There is no key, and the account refuses key access.
+- **How long:** the rule in `azure/backup-retention.json` deletes a block blob, which is what a copy is, 30 days after it was made. It does the same for append blobs, snapshots and versions. Azure applies it about once a day, so a copy goes within a day or so of that. **Leave blob soft delete off:** it keeps what the rule has deleted.
 - **Setting:** `BACKUP_CONTAINER_URL` is the container's address. It is not a secret. Without it no copy is made.
 
 ### Is there a recent backup?
@@ -57,8 +57,8 @@ bash scripts/setup-backups.sh --dry-run   # shows each change and makes none
 bash scripts/setup-backups.sh
 ```
 
-- It stops at the first thing that fails. Run it again to carry on: it finds the account it made by its tag. A role that was made a moment ago can take a few minutes to be found, so a stop at the role assignment is worth one more try after five minutes.
-- Its last step is the app setting, which restarts the app and switches backups on. Before that it checks that the account is in this resource group, that it refuses keys and public access, that the app holds exactly one role on the container with its condition, and that no deploy is running. **Do not deploy for 5 minutes after it.**
+- It stops at the first thing that fails. Run it again to carry on: it finds the account it made by its tag. It also stops, before it changes anything, if there is already a role of that name that differs from `azure/backup-role.json`. A role that was made a moment ago can take a few minutes to be found, so a stop at the role assignment is worth one more try after five minutes.
+- Its last step is the app setting, which restarts the app and switches backups on. Before that it checks that the account is in this resource group, that it refuses keys and public access, that the app holds exactly one role on the container, the one in `azure/backup-role.json`, with its condition, and that no deploy is running. **Do not deploy for 5 minutes after it.**
 - If the first copy is refused because the role is not in force yet, the app tries again an hour later.
 
 Then check the app's access from the host, once there is a copy and at least 5 minutes after the script: open the web app's SSH console in the Azure portal and run
@@ -78,7 +78,7 @@ az lock create -g plannedplates --resource-type Microsoft.Storage/storageAccount
 
 ### Restoring
 
-A copy holds people's accounts and plans. Download it to a folder outside any repository, never print its rows, and delete the folder when done. In one Git Bash shell at the repository's root, after `npm ci`:
+A copy holds people's accounts and plans. Download it to a folder outside any repository, never print its rows, and delete the folder when done. Write `<folder>` below as `C:/...`, not `/c/...`: with `MSYS_NO_PATHCONV=1` set, Git Bash passes a path on as it is typed. In one Git Bash shell at the repository's root, after `npm ci`:
 
 1. Give yourself access to download, for this restore only. Owning the subscription does not give it.
 
@@ -107,10 +107,14 @@ A copy holds people's accounts and plans. Download it to a folder outside any re
 
    Then put the lock back with the command under "Setting it up".
 
-4. Check the copy and make it ready: `node scripts/restore-backup.js <folder>/<name> <folder>/restored`. It must end with `The copy is sound.` It writes `<folder>/restored/plannedplates.db` and prints how many rows each table has. Nobody is signed in in the restored database and no emailed link in it works: `sessions` and `email_tokens` are emptied.
+4. Check the copy and make it ready: `node scripts/restore-backup.js <folder>/<name> <folder>/restored`. It must end with `The copy is sound.` It writes `<folder>/restored/plannedplates.db` and prints how many rows each table has. It refuses a copy that is damaged or that holds a table, index, trigger or view `server/db.js` does not define. In the restored database `sessions` and `email_tokens` are empty and every invitation is closed: everyone signs in again, and an emailed link or an invitation has to be sent again.
 5. Run the server on it: `PORT=3055 DATA_DIR=<folder>/restored PUBLIC_URL=http://localhost:3055 FAKE_MAIL=1 FAKE_AI=1 SQLITE_JOURNAL=DELETE node server/index.js`. From another shell, `curl -s -o /dev/null -w "%{http_code}" http://localhost:3055/api/me` must print 401. Stop the server.
 
-**That much is a trial restore, and it does not touch the live site.** To put the copy on the live site, which is the owner's to decide, go on. Everything is then as it was when the copy was taken: what people did after that is not in it, and accounts that changed since then need handling by hand.
+**That much is a trial restore, and it does not touch the live site.** To put the copy on the live site, which is the owner's to decide, go on. Everything is then as it was when the copy was taken: what people did after that is not in it. **These come back too, and are put right by hand:**
+
+- passwords: one changed since then is the old one again;
+- deleted accounts: one deleted since then exists again;
+- household members: a person removed since then is in the household again.
 
 6. **Try the upload with a harmless file first.** Whether the host accepts a path outside `/home/site/wwwroot` has not been verified. Send a small text file to a new folder with the command in step 7, look for it in the web app's SSH console, and delete it. If it is refused, stop: the copy has to reach the host some other way, and the site is as it was.
 7. Send the restored database to a new folder on the host, beside the live one (`/home/data`), so that nothing is overwritten. Name the folder for the day:

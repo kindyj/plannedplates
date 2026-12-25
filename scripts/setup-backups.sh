@@ -33,9 +33,23 @@ change() {
   fi
 }
 lower() { tr '[:upper:]' '[:lower:]'; }
+# The name of a role and what it allows, on one line: of the custom roles that
+# match a query, and as azure/backup-role.json has it.
+role_facts() {
+  az role definition list --custom-role-only true -g "$GROUP" -o tsv --query "[?$1].[roleName, to_string(length(permissions)), join(',', sort(permissions[].actions[])), join(',', sort(permissions[].notActions[])), join(',', sort(permissions[].dataActions[])), join(',', sort(permissions[].notDataActions[]))]" | lower
+}
+ROLE_FACTS=$(node -e '
+  const role = JSON.parse(require("fs").readFileSync("azure/backup-role.json", "utf8"));
+  const lists = [role.Actions, role.NotActions, role.DataActions, role.NotDataActions].map((list) => list.sort().join(","));
+  console.log([role.Name, 1, ...lists].join("\t"));
+' | lower)
 
 SUB=$(az account show --query id -o tsv)
 [ -n "$SUB" ] || stop "az named no subscription."
+
+# A role of this name that allows something else is not used, and not changed.
+FOUND_ROLE=$(role_facts "roleName=='$ROLE'")
+[ -z "$FOUND_ROLE" ] || [ "$FOUND_ROLE" = "$ROLE_FACTS" ] || stop "there is a role named $ROLE that differs from azure/backup-role.json."
 
 # The account is found by its tag, because its name is made up here.
 ACCOUNT=$(az storage account list -g "$GROUP" --query "[?tags.use=='database-backups'].name" -o tsv)
@@ -55,7 +69,7 @@ change storage container-rm create -g "$GROUP" --storage-account "$ACCOUNT" -n "
 change storage account management-policy create -g "$GROUP" --account-name "$ACCOUNT" --policy @azure/backup-retention.json --output none
 
 echo "2. The app's identity and its access"
-if [ -z "$(az role definition list --custom-role-only true -g "$GROUP" --query "[?roleName=='$ROLE'].name" -o tsv)" ]; then
+if [ -z "$FOUND_ROLE" ]; then
   change role definition create --role-definition "$(sed "s/<sub>/$SUB/" azure/backup-role.json)" --output none
 fi
 CONDITION=$(cat azure/backup-role-condition.txt)
@@ -69,6 +83,7 @@ fi
 # The roles the app holds on the container, wherever they were given.
 app_condition() { az role assignment list --scope "$SCOPE" --include-inherited --query "[?principalId=='$APP_ID'] | [0].condition" -o tsv; }
 assigned() { az role assignment list --scope "$SCOPE" --include-inherited --query "length([?principalId=='$APP_ID'])" -o tsv; }
+app_role() { az role assignment list --scope "$SCOPE" --include-inherited --query "[?principalId=='$APP_ID'] | [0].roleDefinitionId" -o tsv; }
 if [ "$DRY" = 1 ] || [ "$(assigned)" = 0 ]; then
   change role assignment create --assignee-object-id "$APP_ID" --assignee-principal-type ServicePrincipal --role "$ROLE" --scope "$SCOPE" \
     --condition "$CONDITION" --condition-version 2.0 --output none
@@ -76,13 +91,15 @@ fi
 
 echo "3. Checks before the app is pointed at the storage"
 if [ "$DRY" = 1 ]; then
-  echo "would check: the account is in the resource group $GROUP and refuses keys and public access; the app holds one role on the container, with its condition; no deploy is running"
+  echo "would check: the account is in the resource group $GROUP and refuses keys and public access; the app holds one role on the container, the one in azure/backup-role.json, with its condition; no deploy is running"
 else
   id=$(az storage account show -g "$GROUP" -n "$ACCOUNT" --query id -o tsv)
   [ "$(printf %s "$id" | lower)" = "$(printf %s "$ACCOUNT_ID" | lower)" ] || stop "storage account $ACCOUNT is not in the resource group $GROUP."
   open=$(az storage account show -g "$GROUP" -n "$ACCOUNT" --query "allowSharedKeyAccess==\`false\` && allowBlobPublicAccess==\`false\`" -o tsv)
   [ "$open" = true ] || stop "storage account $ACCOUNT accepts keys or public access."
   [ "$(assigned)" = 1 ] && [ "$(app_condition)" = "$CONDITION" ] || stop "the app does not hold exactly one role on the container with the condition in azure/backup-role-condition.txt."
+  role_id=$(app_role)
+  [ "$(role_facts "name=='${role_id##*/}'")" = "$ROLE_FACTS" ] || stop "the app's role on the container is not the one in azure/backup-role.json, or a role made a moment ago cannot be read yet: then run this again in five minutes."
   [ "$(az webapp log deployment list -g "$GROUP" -n "$APP" --query '[0].complete' -o tsv)" = true ] || stop "a deploy is running, and the next step would cut it off. Run this again when it has finished."
 fi
 
