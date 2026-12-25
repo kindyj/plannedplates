@@ -1,0 +1,24 @@
+name: backup check
+
+# Fails, and so emails the owner, when the live site does not say that its
+# database was backed up within the last two days (docs/hosting.md, "Backups").
+on:
+  schedule:
+    - cron: "17 14 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  recent:
+    if: github.repository == 'kindyj/plannedplates'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          for try in 1 2 3; do
+            answer=$(curl -sS --max-time 60 -w ' %{http_code}' https://plannedplates.com/api/backup) || true
+            [ "$answer" = '{"recent":true} 200' ] && exit 0
+            sleep 30
+          done
+          echo "::error::The site does not report a database backup from the last two days."
+          exit 1

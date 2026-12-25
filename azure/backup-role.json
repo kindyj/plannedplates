@@ -1,0 +1,13 @@
+{
+  "Name": "PlannedPlates backup writer",
+  "IsCustom": true,
+  "Description": "Adds copies of the database to the backup container. Assigned with the condition in azure/backup-role-condition.txt.",
+  "Actions": [],
+  "NotActions": [],
+  "DataActions": [
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read"
+  ],
+  "NotDataActions": [],
+  "AssignableScopes": ["/subscriptions/<sub>/resourceGroups/plannedplates"]
+}
