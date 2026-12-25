@@ -508,6 +508,26 @@ test("a stalk of asparagus, leek, chard, rhubarb or brussels sprouts is produce"
   }
 });
 
+test("a stalk of collard greens, watercress, beet, kohlrabi or artichoke stays in the pantry", () => {
+  for (const line of [
+    "collard green stalks", "2 stalks collard greens", "watercress stalks", "beet stalks", "kohlrabi stalks", "artichoke stalks",
+  ]) {
+    assert.equal(parseIngredientLine(line).section, "pantry", line);
+  }
+});
+
+test("a stalk of kale, spinach or bok choy is produce", () => {
+  for (const line of ["kale stalks", "spinach stalks", "bok choy stalks"]) {
+    assert.equal(parseIngredientLine(line).section, "produce", line);
+  }
+});
+
+test("chard and rhubarb are not read inside a longer word", () => {
+  for (const line of ["orchard", "pilchard", "pilchards", "1 can pilchards", "chardonnay", "rhubarby", "strawberryrhubarb"]) {
+    assert.equal(parseIngredientLine(line).section, "pantry", line);
+  }
+});
+
 test("chard, rhubarb and alfalfa sprouts are produce", () => {
   for (const name of ["chard", "rhubarb", "alfalfa sprouts"]) {
     assert.equal(guessSection(name), "produce", name);
