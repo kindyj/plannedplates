@@ -649,3 +649,101 @@ test("red pepper alone, or with more after the comma, is still the vegetable", (
   assert.equal(found("crushed tomatoes", "crushed garlic"), true);
   assert.equal(found("ground beef", "ground beef"), true);
 });
+
+// The assertions from here on mark where each spelling stops. Those on a
+// spelling that #114 does not list hold what was already answered, and decide
+// nothing about it.
+const stillVegetable = (name) => assert.equal(found("bell peppers", name), true, name);
+const notTheSpice = (name) => assert.equal(found("red pepper flakes", name), false, name);
+
+test("only crushed, written apart and in front, makes red-pepper the spice", () => {
+  for (const name of [
+    "red-pepper",
+    "roasted red-pepper",
+    "uncrushed red-pepper",
+    "crushed-red-pepper",
+    "crushed hot red-pepper",
+    "crushed red, pepper",
+  ]) {
+    stillVegetable(name);
+  }
+  for (const name of ["red-pepper", "roasted red-pepper", "crushed redpepper"]) notTheSpice(name);
+  stillVegetable("crushed red peppers");
+});
+
+test("crushed red-pepper takes only one following flake or flakes into its name", () => {
+  assert.equal(found("sausage", "crushed red-pepper sausage"), true);
+  assert.equal(found("flaked coconut", "crushed red-pepper flaked"), true);
+  for (const name of ["crushed red-pepper, flakes", "crushed red-pepper - flakes", "crushed red-pepper flakes flakes"]) {
+    assert.equal(found("corn flakes", name), true, name);
+  }
+});
+
+test("ground red pepper is the spice only in that order, with at most one hot", () => {
+  for (const name of [
+    "unground red pepper",
+    "stoneground red pepper",
+    "chopped red pepper",
+    "ground-red pepper",
+    "ground hot-red pepper",
+    "ground hot hot red pepper",
+    "ground green pepper",
+    "ground red, pepper",
+    "ground red--pepper",
+  ]) {
+    stillVegetable(name);
+  }
+  for (const name of ["ground pepper", "ground hot pepper", "ground redpepper", "ground red onion", "hot red pepper"]) notTheSpice(name);
+  assert.equal(found("bell peppers", "ground red pepper and crushed red-pepper"), false);
+});
+
+test("only the word flake or flakes, after one space or hyphen, is left out of ground red pepper", () => {
+  for (const name of ["ground red pepper to taste", "ground red pepper flaked", "ground red pepper flakey", "ground red pepper, flakes", "ground red pepper - flakes"]) {
+    assert.equal(found("bell peppers", name), false, name);
+    assert.equal(found("red pepper flakes", name), true, name);
+  }
+  assert.equal(found("corn flakes", "ground red pepper flake"), false);
+  // With a hyphen before "flakes" the name is not read as the spice.
+  for (const name of ["ground red pepper-flakes", "red pepper-flakes"]) {
+    stillVegetable(name);
+    notTheSpice(name);
+    assert.equal(found("corn flakes", name), true, name);
+  }
+});
+
+test("the noun-first spice is the whole name, spaced and spelled as listed", () => {
+  for (const name of [
+    "red peppers, crushed",
+    "red pepper, crushed, sliced",
+    "red-pepper, ground",
+    "hot red pepper, ground",
+    "red pepper ground",
+    "red pepper,ground",
+    "red pepper, ",
+    "red pepper, ground\nbeef",
+  ]) {
+    stillVegetable(name);
+  }
+  notTheSpice("pepper, ground");
+});
+
+test("run-together words, other peppers and other marks are not taken for these spellings", () => {
+  for (const name of [
+    "crushedred-pepper",
+    "crushed bell-pepper",
+    "crushed pepper",
+    "groundred pepper",
+    "ground hotred pepper",
+    "bell pepper, crushed",
+    "red pepper , ground",
+    "red pepper, groundnuts",
+    "red pepper flakey",
+  ]) {
+    stillVegetable(name);
+  }
+  for (const name of ["crushed pepper", "redpepper, ground"]) notTheSpice(name);
+  assert.equal(found("crushed tomatoes", "crushed red-pepperflakes"), true);
+  assert.equal(found("corn flakes", "crushed red-pepper,flakes"), true);
+  assert.equal(found("bell peppers", "ground red pepper,flakes"), false);
+  readAsSpice("crushed red pepper");
+});
