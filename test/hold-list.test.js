@@ -81,6 +81,13 @@ test("the hold list runs the data entry", () => {
   assert.match(list, /^for entry in [a-z ]*\bdata\b[a-z ]*; do$/m);
 });
 
+test("the hold list runs every entry its table names", () => {
+  const section = document.split("\n### Hold list\n")[1].split("\n### ")[0];
+  const named = Array.from(section.matchAll(/^\| `([a-z]+)` \|/gm), (row) => row[1]);
+  const run = list.match(/^for entry in ([a-z ]+); do$/m)[1].split(" ");
+  assert.deepEqual(run.sort(), named.sort());
+});
+
 test("an unchanged server/db.js is clear, and the site is not asked", () => {
   assert.deepEqual(data({ main: commits.same, body: '{"recent":false}' }), { said: "data: clear", asked: null });
 });
