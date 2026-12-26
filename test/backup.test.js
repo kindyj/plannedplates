@@ -780,6 +780,78 @@ test("the schema check lets a column be absent only from the table it was added 
   assert.throws(() => checkAltered("grocery_checks", key, ""), /not in the schema/);
 });
 
+// The check, given what server/db.js defines with other values for one object.
+function checkChanged(name, change) {
+  const db = track(openDb(":memory:"));
+  const objects = db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema").all();
+  const at = objects.findIndex((object) => object.name === name);
+  assert.ok(at >= 0, `there is ${name}`);
+  objects[at] = { ...objects[at], ...change };
+  assertOnlySchema({ prepare: () => ({ all: () => objects }) });
+}
+
+test("the schema check reads a quoted value that is more than one word as written", () => {
+  assert.throws(() => checkAltered("recipes", "steps TEXT", '"steps TEXT"'), /not in the schema/);
+});
+
+test("the schema check refuses a copy with an object that is on another table", () => {
+  for (const name of ["recipes", "recipes_household", "sqlite_autoindex_sessions_1"]) {
+    assert.doesNotThrow(() => checkChanged(name, {}), name);
+    assert.throws(() => checkChanged(name, { tbl_name: "users" }), /not in the schema/, name);
+  }
+});
+
+test("the schema check refuses a copy with an object that is of another type", () => {
+  for (const [name, type] of [["recipes", "view"], ["recipes_household", "trigger"], ["sqlite_autoindex_sessions_1", "table"]]) {
+    assert.throws(() => checkChanged(name, { type }), /not in the schema/, name);
+  }
+});
+
+test("the schema check lets the columns of a table, and not of an index, be in another order", () => {
+  // recipes.servings, moved to before title.
+  const db = track(openDb(":memory:"));
+  const { sql } = db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'recipes'").get();
+  const moved = sql.replace("servings INTEGER,", "").replace("title TEXT NOT NULL,", "servings INTEGER, title TEXT NOT NULL,");
+  assert.notEqual(moved, sql);
+  assert.doesNotThrow(() => checkChanged("recipes", { sql: moved }));
+  assert.throws(() => checkAltered("plan_household_date", "(household_id, date)", "(date, household_id)"), /not in the schema/);
+});
+
+test("the schema check takes an object with no statement only where the schema has none", () => {
+  // SQLite keeps no statement for an index it makes for a key.
+  const made = "sqlite_autoindex_sessions_1";
+  assert.doesNotThrow(() => checkChanged(made, { sql: null }));
+  assert.throws(() => checkChanged(made, { sql: "CREATE INDEX x ON sessions(user_id)" }), /not in the schema/);
+  for (const name of ["recipes", "recipes_household"]) assert.throws(() => checkChanged(name, { sql: null }), /not in the schema/, name);
+});
+
+test("the schema check refuses a copy that defines something twice", () => {
+  const db = track(openDb(":memory:"));
+  const objects = db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema").all();
+  for (const name of ["recipes", "recipes_household"]) {
+    const object = objects.find((found) => found.name === name);
+    // The second has the same statement, or one that differs only in its spacing.
+    for (const again of [object, { ...object, sql: `${object.sql} ` }]) {
+      assert.throws(() => assertOnlySchema({ prepare: () => ({ all: () => [...objects, again] }) }), /^Error: The copy defines something twice$/, name);
+    }
+  }
+});
+
+test("the schema check ends a -- comment at a line feed and nowhere else", () => {
+  const written = (text) => () => checkAltered("users", "email TEXT NOT", `email TEXT${text}NOT`);
+  for (const other of ["\r", "\f", "\v", "\u0085", "\u2028", "\u2029"]) {
+    assert.doesNotThrow(written(` -- a note${other}more of it\n`), JSON.stringify(other));
+  }
+  assert.throws(written(" -- a note\nmore "), /not in the schema/);
+});
+
+test("a restore's refusal names the kind of thing with the right article", () => {
+  for (const [type, said] of [["table", "a table"], ["index", "an index"], ["trigger", "a trigger"], ["view", "a view"]]) {
+    const objects = [{ type, name: "spare", tbl_name: "spare", sql: null }];
+    assert.throws(() => assertOnlySchema({ prepare: () => ({ all: () => objects }) }), { message: `The copy has ${said} that is not in the schema: "spare"` });
+  }
+});
+
 test("a name goes into a restore's message with its control characters written out", async () => {
   const plain = (...written) => (err) => {
     assert.doesNotMatch(err.message, /\p{Cc}/u);

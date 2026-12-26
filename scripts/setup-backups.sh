@@ -33,8 +33,8 @@ change() {
   fi
 }
 lower() { tr '[:upper:]' '[:lower:]'; }
-# The name of a role, what it allows and where it can be given, on one line: of the custom roles that
-# match a query, and as azure/backup-role.json has it.
+# The name of a role, what it allows and where it can be given, on one line:
+# of the custom roles that match a query, and as azure/backup-role.json has it.
 role_facts() {
   az role definition list --custom-role-only true -g "$GROUP" -o tsv --query "[?$1].[roleName, to_string(length(permissions)), join(',', sort(permissions[].actions[])), join(',', sort(permissions[].notActions[])), join(',', sort(permissions[].dataActions[])), join(',', sort(permissions[].notDataActions[])), join(',', sort(assignableScopes[]))]" | lower
 }
