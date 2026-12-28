@@ -144,13 +144,16 @@ const entryOut = (row) => row && { ...row, have: row.have === 1 };
 // come from this site alone. Two inline style blocks are allowed, each by its
 // hash: every <style> block in the page served (the export's style reset),
 // read from the file at start-up, and an empty one, which react-native-web
-// adds at run time and then fills through the CSSOM.
+// adds at run time and then fills through the CSSOM. The one outside script
+// is Cloudflare's Web Analytics beacon, which Cloudflare adds to the page on
+// its way to the browser; it reports to this site's own /cdn-cgi/rum.
+const CLOUDFLARE_BEACON = "https://static.cloudflareinsights.com/beacon.min.js/";
 export function contentSecurityPolicy(page) {
   const hash = (text) => `'sha256-${createHash("sha256").update(text, "utf8").digest("base64")}'`;
   const inline = [...page.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => hash(m[1]));
   return [
     "default-src 'self'",
-    "script-src 'self'",
+    `script-src 'self' ${CLOUDFLARE_BEACON}`,
     ["style-src 'self'", ...new Set([...inline, hash("")])].join(" "),
     "img-src 'self'",
     "font-src 'self'",
