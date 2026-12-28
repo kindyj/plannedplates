@@ -23,7 +23,7 @@ test("a line with no number keeps its whole text as the name", () => {
     quantity: null,
     unit: "",
     name: "salt and pepper",
-    section: "produce",
+    section: "pantry",
   });
 });
 
@@ -790,4 +790,52 @@ test("each spelling keeps its own words and its own word boundary", () => {
   }
   notTheSpice("hot pepper, ground");
   assert.equal(found("red pepper flakes", "xcrushed pepper flakes"), true);
+});
+
+const shelved = (section, lines) => {
+  for (const line of lines) assert.equal(parseIngredientLine(line).section, section, line);
+};
+
+test("a spice, tea or extract of a fresh food is pantry", () => {
+  shelved("pantry", [
+    "ground ginger", "celery seed", "crushed red pepper", "red pepper flakes", "cracked pepper", "black pepper",
+    "ground black pepper", "white pepper", "cayenne pepper", "garlic salt", "celery salt", "lemon pepper seasoning",
+    "salt and pepper", "salt & pepper", "ginger tea", "lemon extract", "fennel tea", "fennel extract", "fennel salt",
+    "crushed fennel", "cracked fennel", "1 tsp ground black pepper", "black-pepper",
+  ]);
+});
+
+test("each form word is read on either side of a produce word", () => {
+  for (const word of "ground dried crushed cracked flakes powder seed seeds salt seasoning extract tea".split(" ")) {
+    shelved("pantry", [`${word} ginger`, `ginger ${word}`]);
+  }
+  shelved("pantry", ["mint seasoning blend", "celery seeds", "fennel, ground", "fennel, seed", "fennel, seeds"]);
+});
+
+test("juice is pantry, except lemon and lime juice", () => {
+  shelved("pantry", ["orange juice", "apple juice", "1 cup carrot juice"]);
+  shelved("produce", ["lemon juice", "lime juice", "2 lemons juice", "limes juice", "juice oranges", "juice of 1 orange"]);
+});
+
+test("a line that says fresh is produce whatever its unit or form", () => {
+  shelved("produce", [
+    "2 tbsp chopped fresh mint", "1 tsp fresh oregano", "1 pinch fresh thyme", "1 tbsp fresh chard stalks",
+    "fresh cracked pepper", "fresh garlic powder", "fresh or dried ginger", "fresh orange juice", "fresh ginger",
+  ]);
+  shelved("pantry", ["1 tsp oregano", "1 tbsp chives", "fresh tomato soup", "garlic powder", "fresh curry powder"]);
+});
+
+test("another food in the line still shelves it", () => {
+  shelved("meat", ["black pepper bacon", "lemon pepper seasoning salmon", "ground ginger pork"]);
+  shelved("dairy", ["white pepper jack cheese"]);
+  shelved("produce", ["1 onion, salt and pepper", "ground ginger and carrot"]);
+});
+
+test("a form word that is not beside a produce word moves nothing", () => {
+  shelved("meat", ["ground beef", "1 red pepper, ground beef"]);
+  shelved("pantry", ["pumpkin seeds"]);
+  shelved("produce", [
+    "bell pepper", "tomatoes, crushed", "fennel, ground beets", "salted tomatoes", "teardrop tomatoes",
+    "fennel spice", "1 tsp fennel",
+  ]);
 });
