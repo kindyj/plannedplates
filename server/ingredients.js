@@ -164,9 +164,9 @@ function isProduceWord(word = "") {
 // spice, juice, tea or extract. Words are beside each other with only spaces,
 // hyphens or colors between them, so "red pepper, ground beef" has no "ground
 // pepper"; a comma is passed over only before a "ground", "seed" or "seeds"
-// that ends the name ("fennel, ground"). The produce words in a row with one are part of the same name, as in
-// "lemon pepper seasoning". A juice is named for the word before it: "juice
-// oranges" are oranges.
+// that ends the name ("fennel, ground"). The produce words in a row with one
+// are part of the same name, as in "lemon pepper seasoning". A juice is named
+// for the word before it: "juice oranges" are oranges.
 function spicePlaces(name) {
   const places = new Set();
   let at = 0;
@@ -206,8 +206,8 @@ function singular(word) {
 // Best guess at the store section from the ingredient's name. "frozen" wins
 // over the food it describes; canned, dried and soup names are shelved in the
 // pantry. A produce word that names a spice, juice, tea or extract does not
-// count, unless the line says "fresh". Otherwise a meat word decides, because a dish named for a meat is
-// bought as that meat ("chicken and broccoli", "lemon chicken"); with no meat
+// count, unless the line says "fresh". Otherwise a meat word decides, because a
+// dish named for a meat is bought as that meat ("chicken and broccoli", "lemon chicken"); with no meat
 // word, the last word that names a food decides, because the last word is what
 // is bought ("garlic bread" is bread, "corn tortillas" are tortillas).
 export function guessSection(name, unit = "") {
