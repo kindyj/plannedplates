@@ -140,8 +140,8 @@ export const TITLES_SQL = `SELECT title, role FROM (
   ) GROUP BY lower(title), role ORDER BY max(id) DESC LIMIT 200`;
 const entryOut = (row) => row && { ...row, have: row.have === 1 };
 
-// The website's Content-Security-Policy: scripts, styles and everything else
-// come from this site alone. Two inline style blocks are allowed, each by its
+// The website's Content-Security-Policy: styles and everything else come from
+// this site alone, and so do scripts, with the one exception named below. Two inline style blocks are allowed, each by its
 // hash: every <style> block in the page served (the export's style reset),
 // read from the file at start-up, and an empty one, which react-native-web
 // adds at run time and then fills through the CSSOM. The one outside script
