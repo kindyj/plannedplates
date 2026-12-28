@@ -216,7 +216,7 @@ export function guessSection(name, unit = "") {
   const spices = spicePlaces(name.toLowerCase());
   const fresh = words.includes("fresh");
   if (words.some((w) => ["canned", "sauce", "soup", "paste", "broth", "stock", "oil"].includes(w))) return "pantry";
-  if (!(fresh && spices.size) && words.some((w) => w === "dried" || w === "powder")) return "pantry";
+  if (!fresh && words.some((w) => w === "dried" || w === "powder")) return "pantry";
   if (isPantryButter(name.toLowerCase())) return "pantry";
   // A canned or jarred line is shelved as it was before the listed foods.
   const listed = unit === "can" ? undefined : listedFoodSection(words, unit);

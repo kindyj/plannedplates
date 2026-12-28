@@ -839,3 +839,24 @@ test("a form word that is not beside a produce word moves nothing", () => {
     "fennel spice", "1 tsp fennel",
   ]);
 });
+
+test("a white vegetable is not a spice pepper", () => {
+  shelved("produce", ["1 white onion", "white potatoes", "white cabbage"]);
+});
+
+test("salt and pepper is read by all three words", () => {
+  shelved("produce", ["rice and pepper", "salt with pepper"]);
+});
+
+test("the produce words after a spiced one are part of its name", () => {
+  shelved("pantry", ["ground lemon pepper"]);
+});
+
+test("a listed food and a plural are produce words beside a form word or juice", () => {
+  shelved("pantry", ["orange pineapple juice", "crushed tomatoes"]);
+});
+
+test("powder keeps a line in the pantry unless it says fresh", () => {
+  shelved("pantry", ["chicken with garlic powder"]);
+  shelved("produce", ["1 tbsp fresh basil or 1 tsp dried"]);
+});
