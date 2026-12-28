@@ -2678,12 +2678,12 @@ test("the start that changes how typed meals are ordered removes their whole-wee
     file.exec("INSERT INTO households (id, week_starts_on) VALUES (1, 1), (2, 1), (3, 4)");
     const meal = file.prepare("INSERT INTO plan_entries (household_id, date, slot, title, recipe_id, have) VALUES (?, ?, 'dinner', ?, ?, ?)");
     const typed = (household, date, title, have = 0) => meal.run(household, date, title, null, have);
-    const cooked = (household, date, name, unit = "", have = 0) => {
+    const cooked = (household, date, name, unit = "", have = 0, title = "Supper") => {
       const { id } = file.prepare("INSERT INTO recipes (household_id, title) VALUES (?, 'Supper') RETURNING id").get(household);
       file.prepare("INSERT INTO recipe_ingredients (recipe_id, position, quantity, unit, name, section) VALUES (?, 0, 1, ?, ?, 'pantry')").run(id, unit, name);
-      meal.run(household, date, "Supper", id, have);
+      meal.run(household, date, title, id, have);
     };
-    const mark = file.prepare("INSERT INTO grocery_ordered (household_id, week_start, key) VALUES (?, '2026-12-07', ?)");
+    const mark = file.prepare("INSERT INTO grocery_ordered (household_id, week_start, key) VALUES (?, ?, ?)");
 
     typed(1, "2026-12-07", "Frozen Pizzas");
     typed(1, "2026-12-13", "Leftovers", 1);
@@ -2701,11 +2701,22 @@ test("the start that changes how typed meals are ordered removes their whole-wee
     typed(3, "2026-12-15", "Chili");
     typed(3, "2026-12-15", "Ramen");
     cooked(3, "2026-12-16", "ramen");
+    // Household 1's later weeks, and a name household 2 cooks with.
+    typed(1, "2026-12-07", "Pizza");
+    cooked(1, "2026-12-15", "pizza");
+    typed(1, "2026-12-22", "Chili");
+    typed(1, "2026-12-08", "Stew");
+    cooked(2, "2026-12-08", "stew");
+    // A recipe meal's title is not a typed meal's name.
+    cooked(1, "2026-12-08", "beans", "", 0, "Goulash");
 
     const goes = [
+      [1, "chili|", "2026-12-21"],
       [1, "frozen pizza|"],
       [1, "leftover|"],
+      [1, "pizza|"],
       [1, "rice|"],
+      [1, "stew|"],
       [2, "salad|"],
       [3, "chili|"],
       [3, "stew|"],
@@ -2714,8 +2725,10 @@ test("the start that changes how typed meals are ordered removes their whole-wee
       [1, "chip|"], // shared with a recipe marked as had
       [1, "curry|"], // the typed meal of the name is in another week
       [1, "extra:7"],
+      [1, "goulash|"], // a recipe meal's title
       [1, "meal:frozen pizza|@2026-12-07"],
       [1, "milk|@2026-12-09"],
+      [1, "pizza|", "2026-12-14"], // a recipe's, in the week after the typed meal's
       [1, "rice|cup"],
       [1, "salad|"], // another household plans it, this one does not
       [1, "soup|"], // a recipe's
@@ -2724,14 +2737,17 @@ test("the start that changes how typed meals are ordered removes their whole-wee
       [2, "stew|"],
       [3, "ramen|"],
     ];
-    for (const [household, key] of [...goes, ...stays]) mark.run(household, key);
+    // A mark is in the week of 2026-12-07 unless it says another.
+    const inWeek = ([household, key, week = "2026-12-07"]) => [household, week, key];
+    for (const row of [...goes, ...stays]) mark.run(...inWeek(row));
     file.exec("INSERT INTO staples (id, household_id, name, section) VALUES (1, 1, 'Frozen pizza', 'frozen')");
     file.exec("INSERT INTO staple_weeks (staple_id, week_start, every, ordered) VALUES (1, '2026-12-07', 1, 1)");
     file.close();
 
-    const marks = () => file.prepare("SELECT household_id AS h, key FROM grocery_ordered ORDER BY h, key").all().map((row) => [row.h, row.key]);
+    const marks = () =>
+      file.prepare("SELECT household_id AS h, week_start AS week, key FROM grocery_ordered ORDER BY h, key, week_start").all().map((row) => [row.h, row.week, row.key]);
     file = openDb(path);
-    assert.deepEqual(marks(), stays);
+    assert.deepEqual(marks(), stays.map(inWeek));
     assert.equal(file.prepare("SELECT ordered FROM staple_weeks").get().ordered, 1);
 
     // A mark made since is never removed, though its name is a typed meal's.
