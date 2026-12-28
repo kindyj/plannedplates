@@ -245,7 +245,10 @@ const STAPLE_KINDS = new Set(
 // read as one word of its own. "red pepper" alone is the vegetable.
 const PEPPER_SPICES = [
   [/\bcayenne pepper\b/g, "cayenne"],
-  [/\b(?:crushed )?(?:red )?pepper flakes?\b|\bcrushed red pepper\b|\b(?:crushed red-pepper|ground red[ -]pepper)\b(?![ -]flakes?\b)/g, "pepperflakes"],
+  [/\b(?:crushed )?(?:red )?pepper flakes?\b|\bcrushed red pepper\b|\bcrushed red-pepper(?:[ -]flakes?)?\b|\bground (?:hot )?red[ -]pepper\b(?![ -]flakes?\b)/g, "pepperflakes"],
+  // Written with the noun first, only when that is the whole name: in
+  // "1 red pepper, ground beef" the pepper is the vegetable.
+  [/^red pepper, (?:ground|crushed)$/g, "pepperflakes"],
 ];
 // A color tells two foods apart but does not name one: "black beans" should
 // not find "black olives".
