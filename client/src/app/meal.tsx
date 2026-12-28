@@ -1,4 +1,4 @@
-import { useLocalSearchParams } from 'expo-router';
+import { Redirect, useLocalSearchParams } from 'expo-router';
 import { useState } from 'react';
 import { Pressable, View } from 'react-native';
 
@@ -21,8 +21,22 @@ function mealOf(picked: Picked) {
   return title ? { title } : null;
 }
 
+// A real day as YYYY-MM-DD, judged as the server judges it (server/dates.js).
+// An address can hold anything, including nothing or the same name twice.
+function isDay(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const time = Date.parse(`${value}T00:00:00Z`);
+  const year = Number(value.slice(0, 4));
+  return !Number.isNaN(time) && year >= 2000 && year <= 2100 && new Date(time).toISOString().slice(0, 10) === value;
+}
+
+// Without a day there is nothing to add to, so the week plan is shown instead.
 export default function AddMealScreen() {
-  const { date } = useLocalSearchParams<{ date: string }>();
+  const { date } = useLocalSearchParams();
+  return isDay(date) ? <AddMeal date={date} /> : <Redirect href="/" />;
+}
+
+function AddMeal({ date }: { date: string }) {
   const [slot, setSlot] = useState<Slot>('dinner');
   const [main, setMain] = useState(NOTHING);
   const [side, setSide] = useState(NOTHING);
