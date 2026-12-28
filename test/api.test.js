@@ -1422,7 +1422,7 @@ for (const [where, above] of [["", "."], [", from a checkout inside a dot-folder
   });
 }
 
-test("every response carries a Content-Security-Policy that allows only the site's own scripts and styles", async () => {
+test("every response carries a Content-Security-Policy that allows the site's own scripts and styles and Cloudflare's analytics script", async () => {
   const webDir = mkdtempSync(join(tmpdir(), "plates-web-"));
   const reset = "\n      html, body { height: 100%; }\n      #root { display: flex; }\n    ";
   writeFileSync(
@@ -1442,7 +1442,8 @@ test("every response carries a Content-Security-Policy that allows only the site
     assert.equal(served, reset);
     const expected = {
       "default-src": ["'self'"],
-      "script-src": ["'self'"],
+      // Cloudflare's Web Analytics script, by its path and nothing else on that host.
+      "script-src": ["'self'", "https://static.cloudflareinsights.com/beacon.min.js/"],
       // The page's own style block, by the hash of the text served, and the
       // empty block react-native-web adds at run time.
       "style-src": ["'self'", sha256(served), sha256("")],

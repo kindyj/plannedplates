@@ -187,7 +187,7 @@ export function openDb(path, journalMode = "WAL") {
 // Columns added after the first version. CREATE TABLE IF NOT EXISTS leaves an
 // existing table as it is, so each of these is added to it here, once. A new
 // column goes in this list, not in SCHEMA.
-const ADDED_COLUMNS = [
+export const ADDED_COLUMNS = [
   // Who made a counted Claude call, so that a person's calls for the day are
   // theirs whichever household they are in. Empty once that person's account
   // is deleted. The fourth entry fills the column for the rows already there,
