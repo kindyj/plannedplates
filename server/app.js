@@ -1,14 +1,15 @@
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import express from "express";
 import { z } from "zod";
 import { bearerToken, hashPassword, hashToken, newToken, SESSION_DAYS, verifyPassword } from "./auth.js";
 import { addDays, daysBetween, isDate, weekDates, weekdayName, weekStartOf } from "./dates.js";
 import { transaction } from "./db.js";
-import { buildGroceryList, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, SECTIONS } from "./ingredients.js";
+import { buildGroceryList, displayLabel, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, rowsToBuy, SECTIONS } from "./ingredients.js";
 import { buildOrders, factKey, mergeLines } from "./batches.js";
 import { AiError, SLOTS } from "./suggest.js";
-import { createThrottle } from "./throttle.js";
+import { addressKey, createThrottle } from "./throttle.js";
 
 // The same for everyone, with no environment setting.
 export const LIMITS = {
@@ -33,9 +34,11 @@ export const LIMITS = {
   invitationsPerDay: 5,
   // The most meals one suggestion call returns, and one accept saves.
   ideasPerCall: 7,
-  // The saved recipes one suggestion call is told about, and the most text
-  // their titles and ingredients may come to.
+  // The saved recipes one suggestion call is told about, how many of the best
+  // matches are read to find them, and the most text their titles and
+  // ingredients may come to.
   savedRecipesPerCall: 10,
+  savedRecipesRead: 30,
   savedRecipeChars: 6000,
   // How many ingredient rows of a household's newest recipes are searched for
   // what is on hand.
@@ -44,6 +47,8 @@ export const LIMITS = {
   titlesLookedBack: 1000,
 };
 
+// SQLite's extended result code for a unique constraint that failed.
+const SQLITE_CONSTRAINT_UNIQUE = 2067;
 const VERIFY_HOURS = 48;
 const RESET_HOURS = 1;
 const MINUTES_15 = 15 * 60 * 1000;
@@ -135,15 +140,47 @@ export const TITLES_SQL = `SELECT title, role FROM (
   ) GROUP BY lower(title), role ORDER BY max(id) DESC LIMIT 200`;
 const entryOut = (row) => row && { ...row, have: row.have === 1 };
 
-export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsOrigin, visitorHeader, now = Date.now }) {
+// The website's Content-Security-Policy: styles and everything else come from
+// this site alone, and so do scripts, with the one exception named below. Two
+// inline style blocks are allowed, each by its hash: every <style> block in
+// the page served (the export's style reset), read from the file at start-up,
+// and an empty one, which react-native-web adds at run time and then fills
+// through the CSSOM. The one outside script is Cloudflare's Web Analytics
+// beacon, which Cloudflare adds to the page on its way to the browser; it
+// reports to this site's own /cdn-cgi/rum.
+const CLOUDFLARE_BEACON = "https://static.cloudflareinsights.com/beacon.min.js/";
+export function contentSecurityPolicy(page) {
+  const hash = (text) => `'sha256-${createHash("sha256").update(text, "utf8").digest("base64")}'`;
+  const inline = [...page.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map((m) => hash(m[1]));
+  return [
+    "default-src 'self'",
+    `script-src 'self' ${CLOUDFLARE_BEACON}`,
+    ["style-src 'self'", ...new Set([...inline, hash("")])].join(" "),
+    "img-src 'self'",
+    "font-src 'self'",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+}
+
+export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsOrigin, visitorHeader, commit = null, now = Date.now }) {
   const app = express();
   app.disable("x-powered-by");
 
   const signInByEmail = createThrottle({ limit: 10, windowMs: MINUTES_15, now });
   const authByAddress = createThrottle({ limit: 40, windowMs: MINUTES_15, now });
   const mailByAddress = createThrottle({ limit: 6, windowMs: MINUTES_15, now });
+  // Reachable so that a test can see what the hourly tidy forgets.
+  app.throttles = { signInByEmail, authByAddress, mailByAddress };
+
+  const page = webDir && existsSync(join(webDir, "index.html")) ? readFileSync(join(webDir, "index.html"), "utf8") : "";
+  const csp = contentSecurityPolicy(page);
 
   app.use((req, res, next) => {
+    res.set("Content-Security-Policy", csp);
     res.set("X-Content-Type-Options", "nosniff");
     res.set("Referrer-Policy", "no-referrer");
     res.set("X-Frame-Options", "DENY");
@@ -229,13 +266,19 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // proxy names the visitor in a header (Cloudflare: CF-Connecting-IP). The
   // header is only as good as the host's rule that nothing but that proxy can
   // reach the server: anyone who can connect directly can write what they like.
-  const visitorOf = (req) => (visitorHeader && req.get(visitorHeader)) || req.socket.remoteAddress;
+  // The address is counted under addressKey: an IPv6 visitor by its /64.
+  const visitorOf = (req) => addressKey((visitorHeader && req.get(visitorHeader)) || req.socket.remoteAddress);
 
   function limitAddress(req) {
     if (!authByAddress.take(visitorOf(req))) throw new HttpError(429, "Too many attempts. Try again in 15 minutes.");
   }
 
   // ---- signed-out routes ----
+
+  // Whether the database was copied off the host in the last two days, and
+  // nothing else. Anything but a known recent copy answers false.
+  // server/index.js puts the backups in app.locals.
+  api.get("/backup", (req, res) => res.json({ recent: app.locals.backups?.recent() === true }));
 
   api.post("/auth/signup", async (req, res) => {
     limitAddress(req);
@@ -245,13 +288,24 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     }
     const passwordHash = await hashPassword(body.password);
     // The session is made with the account, before anything is waited for.
-    const { user, token } = transaction(db, () => {
-      const household = db.prepare("INSERT INTO households DEFAULT VALUES RETURNING id").get();
-      const user = db
-        .prepare("INSERT INTO users (household_id, email, password_hash) VALUES (?, ?, ?) RETURNING *")
-        .get(household.id, body.email, passwordHash);
-      return { user, token: startSession(user) };
-    });
+    // Two sign-ups for one address at the same moment both pass the check
+    // above; the second is refused by the table's unique address.
+    let made;
+    try {
+      made = transaction(db, () => {
+        const household = db.prepare("INSERT INTO households DEFAULT VALUES RETURNING id").get();
+        const user = db
+          .prepare("INSERT INTO users (household_id, email, password_hash) VALUES (?, ?, ?) RETURNING *")
+          .get(household.id, body.email, passwordHash);
+        return { user, token: startSession(user) };
+      });
+    } catch (err) {
+      if (err.errcode === SQLITE_CONSTRAINT_UNIQUE && /users\.email/.test(err.message)) {
+        throw new HttpError(409, "That email already has an account. Sign in instead.");
+      }
+      throw err;
+    }
+    const { user, token } = made;
     const answer = { token, user: publicUser(user) };
     await sendQuietly(sendVerification(user));
     res.status(201).json(answer);
@@ -266,7 +320,10 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       throw new HttpError(401, "Wrong email or password.");
     }
     signInByEmail.clear(body.email);
-    res.json({ token: startSession(user), user: publicUser(user) });
+    const token = startSession(user);
+    // The answer is built from the row as it is now: the person may have changed
+    // household while the password was checked.
+    res.json({ token, user: publicUser(db.prepare("SELECT * FROM users WHERE id = ?").get(user.id)) });
   });
 
   api.post("/auth/verify", (req, res) => {
@@ -308,6 +365,10 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     });
     res.json({ ok: true });
   });
+
+  // Which commit is running, so that what is live can be read from the site
+  // (docs/hosting.md, "Unattended deploys").
+  api.get("/build", (req, res) => res.json({ commit }));
 
   // ---- everything below needs a session ----
 
@@ -364,7 +425,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       const gone = db
         .prepare("DELETE FROM users WHERE id = ? AND EXISTS (SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = users.id) RETURNING household_id")
         .get(req.user.id, req.sessionHash);
-      if (!gone) return;
+      if (!gone) throw new HttpError(401, "Sign in again to delete your account.");
       // Invitations sent to this address are over, and no longer hold it. The rows stay for their senders' count of the day.
       db.prepare("UPDATE invitations SET email = '', closed = 1 WHERE email = ?").run(req.user.email);
       // Calls stay counted for the household, and belong to nobody: a later account may be given this id.
@@ -647,28 +708,36 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // it is planned like any other, and its recipe's ingredients are listed.
   api.post("/plan/accept", (req, res) => {
     const place = { date, slot: z.enum(SLOTS) };
+    // One of the household's recipes, with the names of its ingredients that
+    // are on hand and each one's place in the recipe as it was suggested.
+    const Kept = z.object({
+      ...place,
+      recipe_id: z.number().int().positive(),
+      have: z.array(z.string().max(120)).max(LIMITS.ingredientsPerRecipe),
+      have_at: z.array(z.number().int().min(0)).max(LIMITS.ingredientsPerRecipe).optional(),
+    });
+    const Fresh = z.object({
+      ...place,
+      title: text(120).min(1),
+      servings: z.number().int().min(1).max(100).nullable().default(null),
+      ingredients: z.array(Ingredient.extend({ on_hand: z.boolean().default(false) })).max(LIMITS.ingredientsPerRecipe),
+      steps: z.array(text(1000)).max(50),
+    });
+    // Either kind. A meal with a recipe_id is read only as a kept recipe, any
+    // other as a new meal, so a refusal names the field at fault in the kind it
+    // was sent as, which a plain union does not.
+    const Meal = z.unknown().transform((meal, ctx) => {
+      const read = (meal?.recipe_id != null ? Kept : Fresh).safeParse(meal);
+      if (read.success) return read.data;
+      for (const issue of read.error.issues) ctx.addIssue({ ...issue });
+      return z.NEVER;
+    });
     const Accepted = z.object({
       week: date,
       // What the meals were suggested from.
       from: z.enum(["on_hand", "tastes"]).default("on_hand"),
       meals: z
-        .array(
-          z.union([
-            // One of the household's recipes, with the names of its ingredients that are on hand.
-            z.object({
-              ...place,
-              recipe_id: z.number().int().positive(),
-              have: z.array(z.string().max(120)).max(LIMITS.ingredientsPerRecipe),
-            }),
-            z.object({
-              ...place,
-              title: text(120).min(1),
-              servings: z.number().int().min(1).max(100).nullable().default(null),
-              ingredients: z.array(Ingredient.extend({ on_hand: z.boolean().default(false) })).max(LIMITS.ingredientsPerRecipe),
-              steps: z.array(text(1000)).max(50),
-            }),
-          ]),
-        )
+        .array(Meal)
         .min(1)
         .max(LIMITS.ideasPerCall),
     });
@@ -683,8 +752,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
         const kept = "recipe_id" in meal ? ownRecipe(req, meal.recipe_id) : null;
         if (!onHand) return { meal, kept, toBuy: [] };
         if (!kept) return { meal, kept, toBuy: meal.ingredients.filter((row) => !row.on_hand) };
-        const have = new Set(meal.have);
-        return { meal, kept, toBuy: ingredientsOf(kept.id).filter((row) => !have.has(row.name)) };
+        return { meal, kept, toBuy: rowsToBuy(ingredientsOf(kept.id), meal.have, meal.have_at) };
       });
       const buying = placed.reduce((n, one) => n + one.toBuy.length, 0);
       if (buying > 0) {
@@ -707,7 +775,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
           const recipeId = writeRecipe(req.household, recipe, rows);
           entry = addEntry(req.household, { date: meal.date, slot: meal.slot, recipe_id: recipeId, title: meal.title, note: "", have: onHand });
         }
-        for (const row of toBuy) addExtra.run(req.household, week, ingredientLabel(row).slice(0, 120), entry.id);
+        for (const row of toBuy) addExtra.run(req.household, week, displayLabel(row).slice(0, 120), entry.id);
         return entry;
       });
     });
@@ -984,6 +1052,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
 
   const INVITE_DAYS = 7;
   const DAY_MS = 86_400_000;
+  const HOUR_MS = 3_600_000;
   const utcDayNow = () => new Date(now()).toISOString().slice(0, 10);
 
   // The first is the one who has been in the household longest.
@@ -999,6 +1068,29 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     db.prepare("DELETE FROM invitations WHERE created_at <= ? AND (closed = 1 OR expires_at <= ?)").run(now() - DAY_MS, now());
   }
   forgetOldInvitations();
+
+  // What is kept only for a while is forgotten on a timer too, so that nothing
+  // depends on someone using the site: old invitations, and the throttles' keys
+  // (which include invited addresses). startTidying returns a function that
+  // stops it. The timer does not keep the process alive.
+  function tidy() {
+    forgetOldInvitations();
+    for (const throttle of [signInByEmail, authByAddress, mailByAddress]) throttle.prune();
+  }
+  app.startTidying = (every = HOUR_MS, repeat = setInterval, stopRepeating = clearInterval) => {
+    const timer = repeat(() => {
+      // An error here (a locked database, a disk error) would end the process
+      // from inside a timer. Carrying on loses nothing: the next tick, and the
+      // next read of a household, forget the same things.
+      try {
+        tidy();
+      } catch (err) {
+        console.error("tidy failed:", err.message);
+      }
+    }, every);
+    timer.unref?.();
+    return () => stopRepeating(timer);
+  };
 
   function invitationFor(token) {
     const row = db
@@ -1164,14 +1256,22 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     });
   }
 
-  // Written to the call as it was counted: the row for this person, not yet filled in.
+  // Written to the call as it was counted. Call ids are never reused, so the id
+  // alone names it, also when its maker has since deleted their account. A failure
+  // to write goes to the log and does not replace the answer the person is owed.
   function recordUsage(call, usage) {
-    db.prepare("UPDATE ai_calls SET input_tokens = ?, output_tokens = ? WHERE id = ? AND user_id = ? AND input_tokens = 0 AND output_tokens = 0").run(
-      usage.input_tokens,
-      usage.output_tokens,
-      call.id,
-      call.user_id,
-    );
+    try {
+      db.prepare("UPDATE ai_calls SET input_tokens = ?, output_tokens = ? WHERE id = ?").run(usage.input_tokens, usage.output_tokens, call.id);
+    } catch (writeErr) {
+      console.error("usage not recorded:", writeErr);
+    }
+  }
+
+  // What a call that was made but gave no answer is answered with. The tokens it
+  // used are recorded first.
+  function unansweredCall(call, err) {
+    if (err.usage) recordUsage(call, err.usage);
+    return new HttpError(502, err.message);
   }
 
   // The household's saved recipes that use something on hand, the best
@@ -1179,22 +1279,33 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // names of a fixed number of ingredient rows, newest recipes first, so its
   // cost does not grow with the library. A recipe with no ingredients goes by
   // its title.
+  //
+  // One row more is read than is searched: it belongs to the first recipe that
+  // was not read whole, which is left out, because the share of it that is on
+  // hand is not known.
   function savedUsing(req, onHand) {
     const rows = db
       .prepare(
-        `SELECT r.id, coalesce(i.name, r.title) AS name
+        `SELECT r.id, r.title, i.name
          FROM recipes r LEFT JOIN recipe_ingredients i ON i.recipe_id = r.id
          WHERE r.household_id = ? ORDER BY r.id DESC LIMIT ?`,
       )
-      .all(req.household, LIMITS.ingredientsLookedBack);
-    const names = new Map();
-    for (const row of rows) names.set(row.id, [...(names.get(row.id) ?? []), row.name]);
-    const ids = recipesUsing(onHand, [...names].map(([id, list]) => ({ id, names: list }))).slice(0, LIMITS.savedRecipesPerCall);
-    const recipes = ids.map((id) => {
-      const { title, servings } = ownRecipe(req, id);
-      return { id, title, servings, ingredients: ingredientsOf(id) };
-    });
-    return recipesThatFit(recipes, LIMITS.savedRecipeChars);
+      .all(req.household, LIMITS.ingredientsLookedBack + 1);
+    const library = new Map();
+    for (const { id, title, name } of rows) {
+      if (!library.has(id)) library.set(id, { id, title, names: [] });
+      if (name != null) library.get(id).names.push(name);
+    }
+    if (rows.length > LIMITS.ingredientsLookedBack) library.delete(rows.at(-1).id);
+    const ids = recipesUsing(onHand, [...library.values()]).slice(0, LIMITS.savedRecipesRead);
+    // Read one at a time, so that none is read once enough of them fit.
+    function* ranked() {
+      for (const id of ids) {
+        const { title, servings } = ownRecipe(req, id);
+        yield { id, title, servings, ingredients: ingredientsOf(id) };
+      }
+    }
+    return recipesThatFit(ranked(), LIMITS.savedRecipeChars, LIMITS.savedRecipesPerCall);
   }
 
   // Suggestions as the person sees them, the household's own recipes first.
@@ -1249,7 +1360,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       recordUsage(call, usage);
       res.json({ ideas: ideasOut(ideas, saved) });
     } catch (err) {
-      if (err instanceof AiError) throw new HttpError(502, err.message);
+      if (err instanceof AiError) throw unansweredCall(call, err);
       throw err;
     }
   });
@@ -1274,7 +1385,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       recordUsage(call, usage);
       res.json({ ideas: ideasOut(ideas, []).slice(0, most) });
     } catch (err) {
-      if (err instanceof AiError) throw new HttpError(502, err.message);
+      if (err instanceof AiError) throw unansweredCall(call, err);
       throw err;
     }
   });
@@ -1284,11 +1395,12 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // The week's list as lines to order: what is not ticked off as got, each
   // with the price and kind the household has for it.
   //
-  // Food that does not keep (FRESH), and a meal typed without a recipe, is a
-  // line for each day it is needed, so it can be ordered close to that day;
-  // everything else is bought once for the week, on the first day it is needed. `placed` holds the keys already put
-  // in an order.
-  function orderLines(household, start, placed = new Set()) {
+  // Food that does not keep (FRESH) is a line for each day it is needed, so it
+  // can be ordered close to that day; everything else is bought once for the
+  // week, on the first day it is needed. `placed` holds the keys already put
+  // in an order. With `ticked`, the lines ticked off as got are kept too, each
+  // with `checked`.
+  function orderLines(household, start, placed = new Set(), { ticked = false } = {}) {
     const rows = weekRows(household, start);
     const list = weekList(household, start, rows);
     const checked = new Set(list.items.filter((item) => item.checked).map((item) => item.key));
@@ -1343,7 +1455,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     return [
       ...perDay.map((item) => ({ ...line(`${item.key}@${item.day}`, item.key, item, item.day), fresh: true })),
       ...once.map((item) => (waiting(item) ? { ...item, day: firstDay.get(item.fact) } : item)),
-    ].filter((item) => !item.checked);
+    ].filter((item) => ticked || !item.checked);
   }
 
   // The keys of the week's list already put in an order. A staple's mark is
@@ -1367,21 +1479,11 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // line's key is its name as `groceryKey` writes it, `|` and its unit, then
   // `@` and the day for fresh food; an added item's key is `extra:` and its
   // id, and a staple's `staple:` and its id.
-  function boughtBy(household, start, placed) {
-    const named = new Map([
-      ...db
-        .prepare(`SELECT id, name FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`)
-        .all(household, start, start)
-        .map((extra) => [`extra:${extra.id}`, factKey(extra.name)]),
-      ...db
-        .prepare("SELECT id, name FROM staples WHERE household_id = ?")
-        .all(household)
-        .map((staple) => [`staple:${staple.id}`, factKey(staple.name)]),
-    ]);
+  function boughtBy(household, start, placed, named = itemNames(household, start)) {
     const bought = new Map();
     for (const key of placed) {
       const cut = key.indexOf("|");
-      const name = named.get(key) ?? (cut >= 0 ? key.slice(0, cut).slice(0, 120) : null);
+      const name = named.has(key) ? factKey(named.get(key)) : cut >= 0 ? key.slice(0, cut).slice(0, 120) : null;
       if (name == null) continue;
       if (!bought.has(name)) bought.set(name, new Set());
       const day = /@(\d{4}-\d{2}-\d{2})$/.exec(key);
@@ -1390,27 +1492,83 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     return bought;
   }
 
+  // The names of the week's added items and of the household's staples, by
+  // the key each is marked as ordered by.
+  function itemNames(household, start) {
+    return new Map([
+      ...db
+        .prepare(`SELECT id, name FROM grocery_extras WHERE household_id = ? AND ${NEAR_WEEK}`)
+        .all(household, start, start)
+        .map((extra) => [`extra:${extra.id}`, extra.name]),
+      ...db
+        .prepare("SELECT id, name FROM staples WHERE household_id = ?")
+        .all(household)
+        .map((staple) => [`staple:${staple.id}`, staple.name]),
+    ]);
+  }
+
+  // The week's marks as ordered that no line of the list stands for (its meal
+  // deleted, moved or marked as had, an added item hidden, a staple skipped),
+  // so that they can be taken off. A mark that holds no name is left out. One
+  // row for each name the marks hold, with no amount, and with the price and
+  // kind the household has for that name.
+  function unlistedMarks(household, placed, listed, named) {
+    const facts = new Map(
+      db.prepare("SELECT name, price, price_by, kind FROM item_facts WHERE household_id = ?").all(household).map((f) => [f.name, f]),
+    );
+    const rows = new Map();
+    for (const key of placed) {
+      if (listed.has(key)) continue;
+      const cut = key.indexOf("|");
+      const name = named.has(key) ? named.get(key) : cut >= 0 ? key.slice(0, cut).slice(0, 120) : null;
+      if (name == null) continue;
+      const fact = factKey(name);
+      const known = rows.get(fact);
+      if (known) {
+        known.keys.push(key);
+        continue;
+      }
+      const remembered = facts.get(fact);
+      rows.set(fact, {
+        key,
+        keys: [key],
+        name,
+        quantity: null,
+        unit: "",
+        day: null,
+        price: remembered?.price ?? null,
+        price_set: remembered?.price_by === "person",
+        kind: remembered?.kind ?? "food",
+      });
+    }
+    return [...rows.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
   // A line as the client is sent it.
   const labelled = (item) => ({
     key: item.key,
     keys: item.keys,
     name: item.name,
-    label: ingredientLabel(item),
+    label: displayLabel(item),
     day: item.day,
     price: item.price,
     price_set: item.price_set,
     kind: item.kind,
+    covered: item.covered === true,
   });
 
   api.get("/weeks/:start/orders", (req, res) => {
     const start = weekStart(req);
     const placed = placedKeys(req.household, start);
-    const lines = orderLines(req.household, start, placed);
+    const named = itemNames(req.household, start);
+    // The lines ticked off as got are only for the ordered list: they are not ordered again.
+    const all = orderLines(req.household, start, placed, { ticked: true });
+    const lines = all.filter((item) => !item.checked);
     const { order_minimum: minimum } = db.prepare("SELECT order_minimum FROM households WHERE id = ?").get(req.household);
     const orders = buildOrders({
       days: weekDates(start),
       items: lines.filter((item) => !placed.has(item.key)),
-      bought: boughtBy(req.household, start, placed),
+      bought: boughtBy(req.household, start, placed, named),
       minimum,
       target: minimum + LIMITS.orderMargin,
     });
@@ -1418,7 +1576,12 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       start,
       minimum,
       orders: orders.map((order) => ({ ...order, items: order.items.map(labelled) })),
-      ordered: mergeLines(lines.filter((item) => placed.has(item.key))).map(labelled),
+      // Every mark that holds a name, whether its line is listed, ticked off or gone,
+      // so that "Move these back" takes them all off.
+      ordered: [
+        ...mergeLines(all.filter((item) => placed.has(item.key))),
+        ...unlistedMarks(req.household, placed, new Set(all.map((item) => item.key)), named),
+      ].map(labelled),
       // How many different things have no price or kind yet.
       unknown: new Set(lines.filter((item) => !item.known).map((item) => item.fact)).size,
     });
@@ -1529,7 +1692,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       });
       res.json({ estimated: saved.length });
     } catch (err) {
-      if (err instanceof AiError) throw new HttpError(502, err.message);
+      if (err instanceof AiError) throw unansweredCall(call, err);
       throw err;
     }
   });
@@ -1545,7 +1708,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       // A file that is not there is missing, not a screen of the app.
       if (/\.[a-z0-9]{2,5}$/i.test(req.path)) return res.status(404).type("text").send("Not found.");
       res.set("Cache-Control", "no-cache");
-      res.sendFile(join(webDir, "index.html"));
+      res.sendFile("index.html", { root: webDir });
     });
   }
 

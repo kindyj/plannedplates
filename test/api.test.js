@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 import { createApp, LIMITS, TITLES_SQL } from "../server/app.js";
 import { buildOrders } from "../server/batches.js";
-import { recipesThatFit, recipesUsing, savedRecipeText } from "../server/ingredients.js";
-import { createSuggester, tidy, tidyPrices } from "../server/suggest.js";
-import { openDb } from "../server/db.js";
+import { recipesThatFit, recipesUsing, rowsToBuy, savedRecipeText } from "../server/ingredients.js";
+import Anthropic from "@anthropic-ai/sdk";
+import { AiError, createPricer, createSuggester, tidy, tidyPrices } from "../server/suggest.js";
+import { addressKey, createThrottle } from "../server/throttle.js";
+import { addColumn, openDb } from "../server/db.js";
+import { listen } from "./listen.js";
 
 // Drives the real HTTP API against an in-memory database, with email and the
 // meal planner replaced by stand-ins.
@@ -25,12 +29,19 @@ const priceCalls = [];
 let suggestAnswer = null;
 // Set by a test to do something while a price estimate is awaited.
 let whilePricing = null;
+// Set by a test to do something while an email is being sent.
+let whileMailing = null;
 
 before(async () => {
   db = openDb(":memory:");
   const app = createApp({
     db,
-    mailer: { send: async (mail) => void sent.push(mail) },
+    mailer: {
+      send: async (mail) => {
+        sent.push(mail);
+        await whileMailing?.(mail);
+      },
+    },
     // From what is on hand: each saved recipe it is given, missing the
     // ingredients not typed as on hand, then one dinner for each line typed,
     // each needing a lime bought. From tastes: two more dinners than asked
@@ -93,9 +104,7 @@ before(async () => {
     publicUrl: "http://plates.test",
     now: () => clock,
   });
-  await new Promise((resolve) => {
-    server = app.listen(0, "127.0.0.1", resolve);
-  });
+  server = await listen(app);
   base = `http://127.0.0.1:${server.address().port}/api`;
 });
 
@@ -526,6 +535,44 @@ test("suggestions come from what is on hand, need a confirmed email and stop at 
   assert.equal((await ask("lentils")).status, 200);
 });
 
+test("the call from what is on hand marks each planned side as a side dish, and the call from tastes leaves sides out", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  const plan = (body) => call("POST", "/plan", { token, body });
+  // The text Claude is sent for the input a route handed the suggester.
+  const requestFor = async (input) => {
+    let request;
+    const answer = input.tastes != null ? { dinners: [] } : { ideas: [] };
+    const create = async (params) => {
+      request = params.messages[0].content;
+      return { stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 2 }, content: [{ type: "text", text: JSON.stringify(answer) }] };
+    };
+    await createSuggester({ client: { beta: { messages: { create } } } })(input);
+    return request;
+  };
+  const requestAfter = async (path, body) => {
+    assert.equal((await call("POST", path, { token, body })).status, 200);
+    return requestFor(suggestCalls.at(-1));
+  };
+  const fromOnHand = () => requestAfter("/weeks/2026-12-07/suggest", { on_hand: "rice" });
+  const onHandText = (planned) =>
+    `<on_hand>\nrice\n</on_hand>\n\nAlready planned this week:\n${planned}\n\nFavorite recipes:\n(none saved)\n\n<saved_recipes>\n(none use what is on hand)\n</saved_recipes>`;
+
+  await plan({ date: "2026-12-08", slot: "dinner", title: "Chili" });
+  assert.equal(await fromOnHand(), onHandText("- 2026-12-08 dinner: Chili"));
+
+  await plan({ date: "2026-12-09", slot: "dinner", title: "Tacos", side: { title: "Beans" } });
+  assert.equal(
+    await fromOnHand(),
+    onHandText("- 2026-12-08 dinner: Chili\n- 2026-12-09 dinner: Tacos\n- 2026-12-09 dinner (side dish): Beans"),
+  );
+  assert.equal(
+    await requestAfter("/weeks/2026-12-07/suggest/dinners", { tastes: "anything", today: "2026-12-07" }),
+    "<tastes>\nanything\n</tastes>\n\n<planned>\n- Chili\n- Tacos\n</planned>",
+  );
+});
+
 test("a suggested dinner placed on a day is planned as already had, and only what is missing is listed to buy", async () => {
   const { token } = await signUp();
   const idea = {
@@ -616,6 +663,108 @@ test("a saved recipe that uses what is on hand is suggested as it was saved, and
   } finally {
     suggestAnswer = null;
   }
+});
+
+test("a recipe named twice in an answer is suggested as it was named first", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  await call("POST", "/recipes", { token, body: { title: "Dal", ingredients_text: "1 cup lentils\n1 onion" } });
+  suggestAnswer = () => [[2], [1]].map((missing) => ({ saved: 1, missing, title: "x", servings: 1, ingredients: [], steps: [] }));
+  try {
+    const { ideas } = (await call("POST", "/weeks/2026-12-07/suggest", { token, body: { on_hand: "lentils" } })).body;
+    assert.deepEqual(ideas.map((idea) => idea.ingredients.map((row) => [row.name, row.on_hand])), [[["lentils", true], ["onion", false]]]);
+  } finally {
+    suggestAnswer = null;
+  }
+});
+
+test("a placed recipe with two ingredients of one name lists the one that is missing, with its own amount", async () => {
+  const { token } = await signUp();
+  const save = async (ingredients_text, id) =>
+    (await call(id ? "PUT" : "POST", id ? `/recipes/${id}` : "/recipes", { token, body: { title: "Sweet lentils", ingredients_text } })).body.recipe;
+  const listedAfter = async (meal, date) => {
+    const placed = await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [{ ...meal, date, slot: "dinner" }] } });
+    assert.equal(placed.status, 201);
+    const { extras } = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body;
+    await call("DELETE", `/plan/${placed.body.entries[0].id}`, { token });
+    return extras.map((e) => e.name);
+  };
+  const { id: recipe_id } = await save("1 cup lentils\n1 cup sugar\n2 tbsp sugar\n1 onion");
+  assert.deepEqual(await listedAfter({ recipe_id, have: ["lentils", "sugar"], have_at: [0, 2] }, "2026-12-08"), ["1 cup sugar", "1 onion"]);
+  assert.deepEqual(await listedAfter({ recipe_id, have: ["lentils", "sugar"], have_at: [0, 1] }, "2026-12-08"), ["2 tbsp sugar", "1 onion"]);
+  assert.deepEqual(await listedAfter({ recipe_id, have: ["lentils", "sugar", "sugar"], have_at: [0, 1, 2] }, "2026-12-08"), ["1 onion"]);
+  // Without places, each name still accounts for one ingredient.
+  assert.deepEqual(await listedAfter({ recipe_id, have: ["lentils", "sugar"] }, "2026-12-08"), ["2 tbsp sugar", "1 onion"]);
+
+  // Edited since it was suggested: a name is matched where it is now, and a place that now holds another name is not.
+  await save("1 cup rice\n1 cup lentils\n1 onion", recipe_id);
+  assert.deepEqual(await listedAfter({ recipe_id, have: ["lentils"], have_at: [0] }, "2026-12-08"), ["1 cup rice", "1 onion"]);
+});
+
+test("a place in a kept recipe is zero or more, and no more places are taken than a recipe has ingredients", async () => {
+  const { token } = await signUp();
+  const { id: recipe_id } = (await call("POST", "/recipes", { token, body: { title: "Lentils", ingredients_text: "1 cup lentils" } })).body.recipe;
+  const place = (have_at) =>
+    call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [{ recipe_id, have: [], have_at, date: "2026-12-08", slot: "dinner" }] } });
+  const places = (length) => Array.from({ length }, (_, i) => i);
+  for (const have_at of [[-1], places(LIMITS.ingredientsPerRecipe + 1)]) {
+    const refused = await place(have_at);
+    assert.equal(refused.status, 400);
+    assert.match(refused.body.error, /have_at/);
+  }
+  assert.equal((await place(places(LIMITS.ingredientsPerRecipe))).status, 201);
+});
+
+test("a name whose place has changed does not take the row another name was seen at", () => {
+  const rows = [{ name: "onion", quantity: 1 }, { name: "sugar", quantity: 2 }, { name: "sugar", quantity: 3 }];
+  assert.deepEqual(rowsToBuy(rows, ["sugar", "sugar"], [0, 1]), [rows[0]]);
+  assert.deepEqual(rowsToBuy(rows, ["sugar"], [9]), [rows[0], rows[2]]);
+  assert.deepEqual(rowsToBuy(rows, ["salt"], [1]), rows);
+});
+
+test("a meal that cannot be placed is refused by the name of the field at fault", async () => {
+  const { token } = await signUp();
+  const { recipe } = (await call("POST", "/recipes", { token, body: { title: "Dal", ingredients_text: "1 cup lentils" } })).body;
+  const refusal = async (meal) => {
+    const { status, body } = await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [{ date: "2026-12-09", slot: "dinner", ...meal }] } });
+    assert.equal(status, 400);
+    return body.error;
+  };
+  const fresh = { recipe_id: null, title: "Soup", servings: 2, ingredients: [{ quantity: 1, unit: "", name: "leek" }], steps: [] };
+  assert.match(await refusal({ ...fresh, title: "" }), /^meals\.0\.title /);
+  assert.match(await refusal({ ...fresh, ingredients: [{ quantity: 1, unit: "", name: "" }] }), /^meals\.0\.ingredients\.0\.name /);
+  assert.match(await refusal({ ...fresh, slot: "brunch" }), /^meals\.0\.slot /);
+  assert.match(await refusal({ recipe_id: recipe.id }), /^meals\.0\.have /);
+  assert.match(await refusal({ recipe_id: recipe.id, have: ["lentils", 7] }), /^meals\.0\.have\.1 /);
+  assert.match(await refusal({ recipe_id: "dal", have: [] }), /^meals\.0\.recipe_id /);
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07", { token })).body.entries, []);
+});
+
+test("a meal with a recipe_id is read only as a kept recipe, whatever else it carries", async () => {
+  const { token } = await signUp();
+  const { recipe } = (await call("POST", "/recipes", { token, body: { title: "Dal", ingredients_text: "1 cup lentils" } })).body;
+  const full = { title: "Soup", servings: 2, ingredients: [{ quantity: 1, unit: "", name: "leek" }], steps: ["Simmer."] };
+  const place = (meal) => call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [{ ...full, ...meal, date: "2026-12-09", slot: "dinner" }] } });
+  const recipes = async () => (await call("GET", "/recipes", { token })).body.recipes.map((r) => r.title);
+  const planned = async () => (await call("GET", "/weeks/2026-12-07", { token })).body.entries;
+
+  for (const [fault, field] of [
+    [{ recipe_id: recipe.id, have: ["lentils"], have_at: [-1] }, /^meals\.0\.have_at\.0 /],
+    [{ recipe_id: recipe.id, have: "lentils" }, /^meals\.0\.have /],
+    [{ recipe_id: 0, have: ["lentils"] }, /^meals\.0\.recipe_id /],
+  ]) {
+    const { status, body } = await place(fault);
+    assert.equal(status, 400);
+    assert.match(body.error, field);
+    assert.deepEqual(await recipes(), ["Dal"]);
+    assert.deepEqual(await planned(), []);
+  }
+
+  const { status, body } = await place({ recipe_id: recipe.id, have: ["lentils"], have_at: [0] });
+  assert.equal(status, 201);
+  assert.deepEqual(body.entries.map((e) => [e.recipe_id, e.title]), [[recipe.id, "Dal"]]);
+  assert.deepEqual(await recipes(), ["Dal"]);
 });
 
 test("dinner ideas start from the tastes typed, one for each dinner not yet planned from today, and need a confirmed email", async () => {
@@ -720,12 +869,12 @@ test("the dinner call asks for as many dinners as are open, keeps the typed line
   const client = {
     beta: {
       messages: {
-        parse: async (params) => {
+        create: async (params) => {
           requests.push(params);
           return {
             stop_reason: "end_turn",
             usage: { input_tokens: 1, output_tokens: 2 },
-            parsed_output: { dinners: [dinner("Bean tacos"), dinner("Bean soup"), dinner("Bean chili")] },
+            content: [{ type: "text", text: JSON.stringify({ dinners: [dinner("Bean tacos"), dinner("Bean soup"), dinner("Bean chili")] }) }],
           };
         },
       },
@@ -824,7 +973,8 @@ test("turning off \"Have it\" on a placed suggestion hides its items to buy whil
   // The order already placed still holds the cumin, so the recipe's cumin counts as nothing in what is left to order.
   await call("PUT", "/items/fact", { token, body: { name: "cumin", price: 5, kind: "food" } });
   const off = await orders();
-  assert.deepEqual(off.ordered, []);
+  // Hidden, its mark still holds its name, so it is listed as ordered and can be moved back.
+  assert.deepEqual(off.ordered.map((i) => [i.label, i.price, i.keys]), [["cumin", 5, [`extra:${cumin.id}`]]]);
   assert.deepEqual(off.orders.map((o) => [o.items.map((i) => i.name).sort(), o.total]), [[["carrots", "cumin", "lentils", "limes"], 0]]);
 
   // On again: the same items, once each, with their tick and their mark as ordered.
@@ -953,6 +1103,113 @@ test("only a household's newest recipes are searched for what is on hand", async
   assert.deepEqual(suggestCalls.at(-1).saved.map((r) => r.title), ["Newest"]);
 });
 
+test("a recipe that is not read whole within the search limit is left out, and one that just fits is not", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  const save = (title, lines) => call("POST", "/recipes", { token, body: { title, ingredients_text: lines.join("\n") } });
+  const things = (count) => Array.from({ length: count }, (_, n) => `thing ${n}`);
+  const sent = async () => {
+    assert.equal((await call("POST", "/weeks/2026-12-07/suggest", { token, body: { on_hand: "quinoa" } })).status, 200);
+    return suggestCalls.at(-1).saved.map((r) => r.title);
+  };
+  // Every ingredient of the oldest recipe names the food on hand, so any part of it would match in full.
+  await save("Oldest", Array.from({ length: LIMITS.ingredientsPerRecipe }, (_, n) => `quinoa ${n}`));
+  for (let n = 1; n < LIMITS.ingredientsLookedBack / LIMITS.ingredientsPerRecipe; n++) await save(`Filler ${n}`, things(LIMITS.ingredientsPerRecipe));
+  const oldest = (await call("GET", "/recipes", { token })).body.recipes.find((r) => r.title === "Oldest").id;
+  const edit = (lines) => call("PUT", `/recipes/${oldest}`, { token, body: { title: "Oldest", ingredients_text: lines.join("\n") } });
+  assert.deepEqual(await sent(), ["Oldest"], "the last row searched is the last of the oldest recipe");
+  await save("One more", ["1 egg"]);
+  assert.deepEqual(await sent(), [], "one row of the oldest recipe is past the limit");
+  await edit(["1 cup quinoa", ...things(LIMITS.ingredientsPerRecipe - 2)]);
+  assert.deepEqual(await sent(), ["Oldest"], "it is read whole again");
+});
+
+test("recipes that are too long to send make way for the next best matches, up to a fixed number read", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  const save = (title, lines) => call("POST", "/recipes", { token, body: { title, ingredients_text: lines.join("\n") } });
+  const sent = async () => {
+    assert.equal((await call("POST", "/weeks/2026-12-07/suggest", { token, body: { on_hand: "quinoa" } })).status, 200);
+    return suggestCalls.at(-1).saved.map((r) => r.title);
+  };
+  assert.ok(LIMITS.savedRecipesRead > LIMITS.savedRecipesPerCall);
+  const short = Array.from({ length: LIMITS.savedRecipesPerCall + 1 }, (_, n) => `Short ${n}`);
+  for (const title of short) await save(title, ["quinoa", "1 egg"]);
+  // Every ingredient is on hand, so these rank first; each is longer than all the text one call may hold.
+  const long = Array.from({ length: Math.ceil(LIMITS.savedRecipeChars / 100) }, (_, n) => `quinoa ${"x".repeat(100)} ${n}`);
+  const longest = LIMITS.savedRecipesRead - LIMITS.savedRecipesPerCall;
+  for (let n = 0; n < longest; n++) await save(`Long ${n}`, long);
+  const newestShort = short.toReversed();
+  assert.deepEqual(await sent(), newestShort.slice(0, LIMITS.savedRecipesPerCall), "as many as one call is told about, and no more");
+  await save("Long, one more", long);
+  assert.deepEqual(await sent(), newestShort.slice(0, LIMITS.savedRecipesPerCall - 1), "the last one is past the number read");
+});
+
+test("a recipe with only a title comes after every recipe matched by its ingredients", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  await call("POST", "/recipes", { token, body: { title: "Roast", ingredients_text: "1 lb chicken\n1 cup rice\n1 carrot\n1 lemon" } });
+  await call("POST", "/recipes", { token, body: { title: "Big stew", ingredients_text: "1 lb chicken\n1 turnip\n1 leek\n1 parsnip\n1 cup barley" } });
+  for (let n = 0; n < LIMITS.savedRecipesPerCall; n++) await call("POST", "/recipes", { token, body: { title: `Chicken ${"ABCDEFGHIJKLMN"[n]}` } });
+  assert.equal((await call("POST", "/weeks/2026-12-07/suggest", { token, body: { on_hand: "chicken, rice, carrots" } })).status, 200);
+  const titles = suggestCalls.at(-1).saved.map((r) => r.title);
+  assert.deepEqual(titles.slice(0, 3), ["Roast", "Big stew", "Chicken J"], "even one with a small share on hand");
+  assert.equal(titles.length, LIMITS.savedRecipesPerCall, "a title still finds a recipe");
+});
+
+test("a staple is told by its whole name, however it is written, and a spice named for pepper is not the vegetable", () => {
+  // Beside rice, a staple leaves the recipe all on hand; counted as food it would be half on hand and rank below the one that is two thirds.
+  for (const staple of [
+    "salt to taste",
+    "salt and pepper to taste",
+    "extra-virgin olive oil",
+    "extra virgin olive oil",
+    "kosher salt, to taste",
+    "olive oil, divided",
+    "freshly ground black pepper",
+    "freshly cracked black pepper",
+    "coarse salt",
+  ]) {
+    const recipes = [{ id: 1, names: ["rice", "eggs", "peas"] }, { id: 2, names: ["rice", staple] }];
+    assert.deepEqual(recipesUsing("rice, eggs", recipes), [2, 1], staple);
+    assert.deepEqual(recipesUsing("bell peppers, olives, extra-firm tofu", [{ id: 1, names: [staple] }]), [], `${staple} is not found`);
+  }
+  for (const spice of ["crushed red pepper", "red pepper flakes", "crushed red pepper flakes", "cayenne pepper", "ground cayenne pepper"]) {
+    const found = (onHand, name) => recipesUsing(onHand, [{ id: 1, names: [name] }]).length === 1;
+    assert.equal(found("bell peppers", spice), false, `bell peppers do not find ${spice}`);
+    assert.equal(found(spice, "red bell peppers"), false, `${spice} does not find bell peppers`);
+    assert.equal(found("corn flakes", spice), false, `corn flakes do not find ${spice}`);
+    assert.equal(found(spice, spice), true, `${spice} finds itself`);
+    // It is a food to have or to buy, not a staple.
+    assert.deepEqual(recipesUsing("rice", [{ id: 1, names: ["rice", spice] }, { id: 2, names: ["rice"] }]), [2, 1], spice);
+  }
+  assert.deepEqual(recipesUsing("red pepper flakes", [{ id: 1, names: ["crushed red pepper"] }]), [1], "one spice by either name");
+  // Food named with the same words is still food.
+  for (const name of ["1 red pepper", "red bell pepper, divided", "green peppers"]) assert.deepEqual(recipesUsing("bell peppers", [{ id: 1, names: [name] }]), [1], name);
+  assert.deepEqual(recipesUsing("olives", [{ id: 1, names: ["green olives"] }]), [1]);
+});
+
+test("food typed after \"no\" or \"without\" is not on hand", () => {
+  const recipes = [
+    { id: 1, names: ["peanuts"] },
+    { id: 2, names: ["chicken"] },
+    { id: 3, names: ["shrimp"] },
+    { id: 4, names: ["lasagna noodles"] },
+    { id: 5, names: ["nori"] },
+  ];
+  const using = (onHand) => recipesUsing(onHand, recipes);
+  assert.deepEqual(using("no peanuts"), []);
+  assert.deepEqual(using("chicken, No peanuts or shrimp"), [2], "all that follows it in the item");
+  assert.deepEqual(using("chicken without any peanuts\nshrimp"), [2, 3], "what is before it, and the next item, are on hand");
+  assert.deepEqual(using("no peanuts; chicken"), [2]);
+  assert.deepEqual(using("We have no peanuts. Chicken and shrimp"), [2, 3], "it ends with the sentence");
+  assert.deepEqual(using("noodles (no peanuts) and chicken"), [2, 4], "or the bracket");
+  assert.deepEqual(using("no-boil noodles, nori"), [4, 5], "only the word itself");
+});
+
 test("saved recipes are matched to what is on hand by the food they name", () => {
   const recipes = [
     { id: 1, names: ["bread", "butter"] },
@@ -982,6 +1239,10 @@ test("saved recipes are sent numbered, and only as many as fit", () => {
   assert.equal(savedRecipeText(bare, 1), "Recipe 1: Frozen pizza\n(no ingredients listed)");
   const room = savedRecipeText(short, 3).length + savedRecipeText(bare, 3).length;
   assert.deepEqual(recipesThatFit([short, long, bare], room), [short, bare], "one that does not fit is passed over");
+  assert.deepEqual(recipesThatFit([short, long, bare], 1000, 2), [short, long], "no more than are asked for");
+  const rest = [short, long, bare].values();
+  recipesThatFit(rest, 1000, 2);
+  assert.equal(rest.next().value, bare, "none is taken after the last one asked for");
 });
 
 test("deleting an account needs the password and takes the household's data with it", async () => {
@@ -1001,7 +1262,8 @@ test("deleting an account needs the password and takes the household's data with
 });
 
 test("every table that holds a household's data is deleted with the household", () => {
-  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => t.name);
+  // sqlite_sequence is SQLite's own table, made by AUTOINCREMENT.
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'").all().map((t) => t.name);
   for (const table of tables.filter((t) => t !== "households")) {
     const cascades = db.prepare(`PRAGMA foreign_key_list(${table})`).all().some((fk) => fk.on_delete === "CASCADE");
     assert.ok(cascades, `${table} has no ON DELETE CASCADE parent`);
@@ -1017,9 +1279,7 @@ test("sign-in is refused after too many wrong passwords for one email", async ()
 
 test("behind a proxy, attempts are counted by the visitor the proxy names", async () => {
   const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", visitorHeader: "cf-connecting-ip" });
-  const proxied = await new Promise((resolve) => {
-    const s = app.listen(0, "127.0.0.1", () => resolve(s));
-  });
+  const proxied = await listen(app);
   const attempt = async (visitor) => {
     const response = await fetch(`http://127.0.0.1:${proxied.address().port}/api/auth/signin`, {
       method: "POST",
@@ -1037,6 +1297,74 @@ test("behind a proxy, attempts are counted by the visitor the proxy names", asyn
   }
 });
 
+test("behind a proxy, IPv6 visitors in one /64 share a count, and an IPv4 address written as IPv6 counts as that address", async () => {
+  const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", visitorHeader: "cf-connecting-ip" });
+  const proxied = await listen(app);
+  const attempt = async (visitor) => {
+    const response = await fetch(`http://127.0.0.1:${proxied.address().port}/api/auth/signin`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": visitor },
+      body: "{}",
+    });
+    return response.status;
+  };
+  try {
+    for (let i = 1; i <= 40; i++) assert.equal(await attempt(`2001:db8:1:2::${i.toString(16)}`), 400);
+    assert.equal(await attempt("2001:DB8:1:2:8000:0:0:1"), 429, "another address in the same /64");
+    assert.equal(await attempt("2001:db8:1:3::1"), 400, "the next /64 is not shut out");
+
+    for (let i = 0; i < 40; i++) assert.equal(await attempt("203.0.113.9"), 400);
+    assert.equal(await attempt("::ffff:203.0.113.9"), 429, "the same IPv4 address written as IPv6");
+    assert.equal(await attempt("::ffff:203.0.113.10"), 400, "the next IPv4 address is not shut out");
+  } finally {
+    proxied.close();
+  }
+});
+
+test("a visitor's address is counted by IPv4 address or IPv6 /64, and anything else as it is", () => {
+  const same = (a, b) => assert.equal(addressKey(a), addressKey(b), `${a} and ${b} share a count`);
+  const apart = (a, b) => assert.notEqual(addressKey(a), addressKey(b), `${a} and ${b} are counted apart`);
+
+  // IPv4: each address is its own key, as written.
+  assert.equal(addressKey("203.0.113.7"), "203.0.113.7");
+  apart("203.0.113.7", "203.0.113.8");
+
+  // IPv6: the first 64 bits, however the address is written.
+  same("2001:db8:1:2::1", "2001:db8:1:2:ffff:ffff:ffff:ffff");
+  same("2001:db8:1:2::", "2001:db8:1:2:8000::"); // differ only in bit 65
+  apart("2001:db8:1:2::", "2001:db8:1:3::"); // differ only in bit 64
+  apart("2001:db8:1:2::", "2001:db8:1:102::");
+  apart("2001:db8:1:2::", "2001:db8:101:2::");
+  same("2001:DB8:1:2::1", "2001:db8:1:2::1");
+  same("2001:0db8:0001:0002:0:0:0:1", "2001:db8:1:2::1");
+  same("2001::1:2:3:4:5:6", "2001:0:1:2:3:4:5:6");
+  same("2001:0:1:2::", "2001:0:1:2:0:0:0:0");
+  same("1:2:3:4:5:6:7::", "1:2:3:4::");
+  same("::1:2:3:4:5:6:7", "0:1:2:3::");
+  same("2001:db8:1:2:3:4:203.0.113.7", "2001:db8:1:2::");
+  apart("2001:db8:1:2::", "2001:db8:1::2");
+  apart("::", "::1:0:0:0:0");
+  assert.equal(addressKey("2001:DB8:0:A::1"), "2001:db8:0:a::/64");
+
+  // A zone id is not part of the address.
+  same("fe80::1%eth0", "fe80::1");
+  same("2001:db8:1:2::1%1", "2001:db8:1:2::2");
+
+  // An IPv4 address written as IPv6 is that IPv4 address.
+  assert.equal(addressKey("::ffff:203.0.113.7"), "203.0.113.7");
+  assert.equal(addressKey("::FFFF:CB00:7107"), "203.0.113.7");
+  assert.equal(addressKey("0:0:0:0:0:ffff:203.0.113.7"), "203.0.113.7");
+  apart("::ffff:203.0.113.7", "::ffff:203.0.113.8");
+  apart("::ffff:203.0.113.7", "::fffe:203.0.113.7");
+  apart("::ffff:203.0.113.7", "1::ffff:203.0.113.7");
+
+  // Anything that is not an address is its own key, unchanged.
+  for (const value of ["", "not an address", " 203.0.113.7", "203.0.113.7 ", " 2001:db8::1", "2001:db8::1, 203.0.113.7", "[2001:db8::1]", "203.0.113.7:80", "1::2::3", "fe80::1%", "1:".repeat(8000), "f".repeat(16_000)]) {
+    assert.equal(addressKey(value), value);
+  }
+  assert.equal(addressKey(undefined), undefined);
+});
+
 test("a suggested meal is fitted to what a recipe may hold", () => {
   const row = (over) => ({ quantity: 1, unit: "cup", name: "rice", section: "pantry", on_hand: true, ...over });
   const idea = (over) => ({ saved: null, missing: [], title: "Rice", servings: 4, ingredients: [row()], steps: ["Cook."], ...over });
@@ -1050,33 +1378,87 @@ test("a suggested meal is fitted to what a recipe may hold", () => {
     2,
   );
   assert.deepEqual(out.map((i) => i.title.length), [120, 4]);
-  assert.equal(out[0].servings, 4);
+  assert.equal(out[0].servings, null, "an amount out of range is left unsaid, as a recipe allows");
   assert.deepEqual(out[0].ingredients.map((r) => [r.quantity, r.unit.length, r.name]), [[null, 3, "rice"], [1, 20, "rice"]]);
   assert.deepEqual(out[0].steps, ["Cook."]);
 });
 
-test("the website serves its files, the app's page for a screen, and 404 for a file that is not there", async () => {
+// The folders above the build folder are the checkout's own, and one of them may
+// start with a dot (a git worktree, say). Dots count only inside the build folder.
+for (const [where, above] of [["", "."], [", from a checkout inside a dot-folder", ".checkouts"]]) {
+  test(`the website serves its files, the app's page for a screen, and 404 for a file that is not there${where}`, async () => {
+    const temp = mkdtempSync(join(tmpdir(), "plates-web-"));
+    const webDir = join(temp, above, "dist");
+    mkdirSync(join(webDir, ".well-known"), { recursive: true });
+    writeFileSync(join(webDir, "index.html"), "<title>PlannedPlates</title>");
+    writeFileSync(join(webDir, "manifest.json"), JSON.stringify({ name: "PlannedPlates" }));
+    writeFileSync(join(webDir, ".notes.txt"), "not for serving");
+    writeFileSync(join(webDir, ".well-known", "notes"), "not for serving");
+    const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", webDir });
+    const site = await listen(app);
+    const get = (path) => fetch(`http://127.0.0.1:${site.address().port}${path}`);
+    try {
+      const manifest = await get("/manifest.json");
+      assert.equal(manifest.status, 200);
+      assert.match(manifest.headers.get("content-type"), /^application\/json/);
+      assert.equal((await manifest.json()).name, "PlannedPlates");
+
+      for (const screen of ["/", "/recipe/12", "/verify?token=a.b"]) {
+        const page = await get(screen);
+        assert.equal(page.status, 200, screen);
+        assert.match(await page.text(), /<title>PlannedPlates/);
+      }
+      for (const missing of ["/apple-touch-icon.png", "/sw.js", "/_expo/static/js/web/old-1234.js"]) {
+        assert.equal((await get(missing)).status, 404, missing);
+      }
+      // A dot-file in the build folder is not served: its path is answered as if
+      // the file were not there.
+      assert.equal((await get("/.notes.txt")).status, 404);
+      assert.match(await (await get("/.well-known/notes")).text(), /<title>PlannedPlates/);
+    } finally {
+      await new Promise((resolve) => site.close(resolve));
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+}
+
+test("every response carries a Content-Security-Policy that allows the site's own scripts and styles and Cloudflare's analytics script", async () => {
   const webDir = mkdtempSync(join(tmpdir(), "plates-web-"));
-  writeFileSync(join(webDir, "index.html"), "<title>PlannedPlates</title>");
+  const reset = "\n      html, body { height: 100%; }\n      #root { display: flex; }\n    ";
+  writeFileSync(
+    join(webDir, "index.html"),
+    `<title>PlannedPlates</title><style id="expo-reset">${reset}</style><script src="/_expo/static/js/web/entry-1.js" defer></script>`,
+  );
   writeFileSync(join(webDir, "manifest.json"), JSON.stringify({ name: "PlannedPlates" }));
   const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test", webDir });
-  const site = await new Promise((resolve) => {
-    const s = app.listen(0, "127.0.0.1", () => resolve(s));
-  });
+  const site = await listen(app);
   const get = (path) => fetch(`http://127.0.0.1:${site.address().port}${path}`);
+  const sha256 = (text) => `'sha256-${createHash("sha256").update(text, "utf8").digest("base64")}'`;
+  const directives = (header) =>
+    Object.fromEntries(header.split(";").map((d) => d.trim().split(/\s+/)).map(([name, ...values]) => [name, values]));
   try {
-    const manifest = await get("/manifest.json");
-    assert.equal(manifest.status, 200);
-    assert.match(manifest.headers.get("content-type"), /^application\/json/);
-    assert.equal((await manifest.json()).name, "PlannedPlates");
-
-    for (const screen of ["/", "/recipe/12", "/verify?token=a.b"]) {
-      const page = await get(screen);
-      assert.equal(page.status, 200, screen);
-      assert.match(await page.text(), /<title>PlannedPlates/);
-    }
-    for (const missing of ["/apple-touch-icon.png", "/sw.js", "/_expo/static/js/web/old-1234.js"]) {
-      assert.equal((await get(missing)).status, 404, missing);
+    const page = await get("/recipe/12");
+    const served = (await page.text()).match(/<style[^>]*>([\s\S]*?)<\/style>/)[1];
+    assert.equal(served, reset);
+    const expected = {
+      "default-src": ["'self'"],
+      // Cloudflare's Web Analytics script, by its path and nothing else on that host.
+      "script-src": ["'self'", "https://static.cloudflareinsights.com/beacon.min.js/"],
+      // The page's own style block, by the hash of the text served, and the
+      // empty block react-native-web adds at run time.
+      "style-src": ["'self'", sha256(served), sha256("")],
+      "img-src": ["'self'"],
+      "font-src": ["'self'"],
+      "connect-src": ["'self'"],
+      "object-src": ["'none'"],
+      "base-uri": ["'none'"],
+      "form-action": ["'self'"],
+      "frame-ancestors": ["'none'"],
+    };
+    for (const path of ["/", "/recipe/12", "/manifest.json", "/sw.js", "/api/me", "/api/no-such-route"]) {
+      const header = (await get(path)).headers.get("content-security-policy");
+      assert.ok(header, path);
+      assert.deepEqual(directives(header), expected, path);
     }
   } finally {
     await new Promise((resolve) => site.close(resolve));
@@ -1481,6 +1863,28 @@ test("an estimate missing or out of range is left out, and answers line up with 
   assert.deepEqual(out, [{ price: null, kind: "food" }, { price: 3.46, kind: "food" }, { price: null, kind: "household" }, null]);
 });
 
+test("an item still to buy from a placed suggestion is stored as it was shown, with a plural unit above 1", async () => {
+  const { token } = await signUp();
+  const meal = {
+    date: "2026-12-09",
+    slot: "dinner",
+    title: "Bean chili",
+    servings: 4,
+    steps: ["Simmer."],
+    ingredients: [
+      { quantity: 1, unit: "cup", name: "rice", section: "pantry", on_hand: true },
+      { quantity: 2, unit: "can", name: "black beans", section: "pantry", on_hand: false },
+      { quantity: 1, unit: "can", name: "corn", section: "pantry", on_hand: false },
+      { quantity: 2, unit: "lb", name: "ground beef", section: "meat", on_hand: false },
+    ],
+  };
+  assert.equal((await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", meals: [meal] } })).status, 201);
+  const extras = (await call("GET", "/weeks/2026-12-07/grocery", { token })).body.extras.map((e) => e.name);
+  assert.deepEqual(extras, ["2 cans black beans", "1 can corn", "2 lb ground beef"]);
+  const lines = (await call("GET", "/weeks/2026-12-07/orders", { token })).body.orders.flatMap((o) => o.items.map((i) => i.label));
+  assert.deepEqual(lines.sort(), ["1 can corn", "2 cans black beans", "2 lb ground beef"]);
+});
+
 test("prices are estimated once, corrected by the person, and the week's orders follow them", async () => {
   const person = await signUp();
   const { token } = person;
@@ -1501,7 +1905,7 @@ test("prices are estimated once, corrected by the person, and the week's orders 
   assert.equal(week.minimum, 35);
   assert.equal(week.unknown, 5);
   assert.deepEqual(week.orders.map((o) => [o.items.map((i) => i.label).sort(), o.total, o.short]), [
-    [["2 can black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza", "Steak"], 0, true],
+    [["2 cans black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza", "Steak"], 0, true],
   ]);
 
   assert.equal((await estimate()).status, 403, "needs a confirmed email");
@@ -1518,7 +1922,7 @@ test("prices are estimated once, corrected by the person, and the week's orders 
   assert.equal(week.unknown, 0);
   assert.deepEqual(
     week.orders.map((o) => [o.days, o.items.map((i) => i.label).sort(), o.total]),
-    [[["2026-12-07", "2026-12-08", "2026-12-10", "2026-12-12"], ["2 can black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza", "Steak"], 44]],
+    [[["2026-12-07", "2026-12-08", "2026-12-10", "2026-12-12"], ["2 cans black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza", "Steak"], 44]],
   );
   assert.equal(week.orders[0].items.find((i) => i.name === "Dish soap").kind, "household");
 
@@ -1563,7 +1967,7 @@ test("prices are estimated once, corrected by the person, and the week's orders 
   assert.equal(marks(), 0);
   assert.equal((await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys, placed: true } })).status, 200);
   week = await orders();
-  assert.deepEqual(week.ordered.map((i) => i.label).sort(), ["2 can black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza"]);
+  assert.deepEqual(week.ordered.map((i) => i.label).sort(), ["2 cans black beans", "4 lb chicken thighs", "Dish soap", "Frozen pizza"]);
   assert.deepEqual(week.orders.map((o) => [o.items.map((i) => i.name), o.total, o.short]), [[["Steak"], 32.5, true]]);
 
   // An added item that is deleted takes its mark with it: the next item added is not shown as ordered.
@@ -1603,7 +2007,7 @@ test("one household cannot read or change another's prices and orders", async ()
   const mine = await signUp();
   const theirs = await signUp();
   await verify(mine);
-  await call("POST", "/plan", { token: mine.token, body: { date: "2026-12-07", slot: "dinner", title: "Steak" } });
+  const meal = (await call("POST", "/plan", { token: mine.token, body: { date: "2026-12-07", slot: "dinner", title: "Steak" } })).body.entry;
   await call("POST", "/plan", { token: theirs.token, body: { date: "2026-12-07", slot: "dinner", title: "Steak" } });
   await call("PUT", "/items/fact", { token: mine.token, body: { name: "Steak", price: 30, kind: "household" } });
   const key = (await call("GET", "/weeks/2026-12-07/orders", { token: mine.token })).body.orders[0].items[0].key;
@@ -1615,6 +2019,13 @@ test("one household cannot read or change another's prices and orders", async ()
   await call("PUT", "/items/fact", { token: theirs.token, body: { name: "Steak", price: 12 } });
   const stillMine = (await call("GET", "/weeks/2026-12-07/orders", { token: mine.token })).body.ordered[0];
   assert.deepEqual([stillMine.price, stillMine.kind], [30, "household"]);
+  await call("PUT", "/weeks/2026-12-07/orders/placed", { token: theirs.token, body: { keys: [key], placed: false } });
+  assert.equal((await call("GET", "/weeks/2026-12-07/orders", { token: mine.token })).body.ordered.length, 1);
+  // A mark whose meal is gone is listed to its own household only, and only it can take it off.
+  await call("DELETE", `/plan/${meal.id}`, { token: mine.token });
+  assert.deepEqual((await call("GET", "/weeks/2026-12-07/orders", { token: theirs.token })).body.ordered, []);
+  const gone = (await call("GET", "/weeks/2026-12-07/orders", { token: mine.token })).body.ordered;
+  assert.deepEqual(gone.map((i) => [i.label, i.price, i.keys]), [["steak", 30, [key]]]);
   await call("PUT", "/weeks/2026-12-07/orders/placed", { token: theirs.token, body: { keys: [key], placed: false } });
   assert.equal((await call("GET", "/weeks/2026-12-07/orders", { token: mine.token })).body.ordered.length, 1);
   assert.equal((await call("GET", "/weeks/2026-12-07/orders")).status, 401);
@@ -1731,11 +2142,11 @@ test("what an order already placed holds counts as nothing in the orders left, u
 
   // Fresh food the order holds for the same day, in another unit, counts as nothing too.
   await plan("2026-12-07", "lunch", "Steak salad", "8 oz steak");
-  assert.deepEqual(await left(), [[["2026-12-07", "2026-12-11"], ["0.25 cup olive oil", "1 lb salmon", "8 oz steak"], 30, true]]);
+  assert.deepEqual(await left(), [[["2026-12-11"], ["0.25 cup olive oil", "1 lb salmon", "8 oz steak"], 30, true]]);
 
   // An item added by hand after the order was placed is a second purchase.
   await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "Olive oil" } });
-  assert.deepEqual(await left(), [[["2026-12-07", "2026-12-11"], ["0.25 cup olive oil", "1 lb salmon", "8 oz steak", "Olive oil"], 39, false]]);
+  assert.deepEqual(await left(), [[["2026-12-11"], ["0.25 cup olive oil", "1 lb salmon", "8 oz steak", "Olive oil"], 39, false]]);
 
   // Once ordered, an item added by hand holds its name as a recipe's line does, ticked off or not.
   await call("PUT", "/items/fact", { token, body: { name: "rice", price: 5, kind: "food" } });
@@ -1747,6 +2158,314 @@ test("what an order already placed holds counts as nothing in the orders left, u
   assert.deepEqual(await left(), saturday);
   await call("PUT", `/grocery/extras/${rice.id}`, { token, body: { checked: true } });
   assert.deepEqual(await left(), saturday);
+});
+
+// A household with Monday's steak and oil and Friday's salmon and oil planned, each priced.
+async function steakAndSalmonWeek() {
+  const person = await signUp();
+  const { token } = person;
+  for (const [name, price] of [["steak", 40], ["olive oil", 9], ["salmon", 30]]) {
+    await call("PUT", "/items/fact", { token, body: { name, price, kind: "food" } });
+  }
+  const plan = async (date, title, ingredients_text) => {
+    const recipe = (await call("POST", "/recipes", { token, body: { title, ingredients_text } })).body.recipe;
+    return (await call("POST", "/plan", { token, body: { date, slot: "dinner", recipe_id: recipe.id, title } })).body.entry;
+  };
+  const monday = await plan("2026-12-07", "Steak", "1 lb steak\n1 tbsp olive oil");
+  const friday = () => plan("2026-12-11", "Salmon", "1 lb salmon\n1/4 cup olive oil");
+  const week = async (start = "2026-12-07") => (await call("GET", `/weeks/${start}/orders`, { token })).body;
+  const place = async (start, items, placed) =>
+    call("PUT", `/weeks/${start}/orders/placed`, { token, body: { keys: items.flatMap((i) => i.keys), placed } });
+  const household = db.prepare("SELECT household_id AS id FROM users WHERE email = ?").get(person.email).id;
+  const marks = (start) =>
+    db
+      .prepare("SELECT key FROM grocery_ordered WHERE household_id = ? AND week_start = ? ORDER BY key")
+      .all(household, start)
+      .map((row) => row.key);
+  return { token, household, monday, friday, week, place, marks };
+}
+
+// What the screen is shown of a week's orders, and of what is ordered.
+const ordersShown = (week) => [week.orders.map((o) => [o.days, o.items.map((i) => [i.label, i.covered]).sort(), o.total, o.short]), week.unknown];
+const orderedShown = (week) => week.ordered.map((i) => [i.label, i.price, i.covered, [...i.keys].sort()]);
+
+test("a placed order's marks stay listed as ordered after their meal is deleted or moved, and moving them back leaves the week as if never ordered", async () => {
+  // A week that was never ordered from: Friday's salmon and oil, $39.
+  const never = await steakAndSalmonWeek();
+  await call("DELETE", `/plan/${never.monday.id}`, { token: never.token });
+  await never.friday();
+  const unordered = ordersShown(await never.week());
+  assert.deepEqual(unordered, [[[["2026-12-11"], [["0.25 cup olive oil", false], ["1 lb salmon", false]], 39, false]], 0]);
+
+  for (const how of ["deleted", "moved"]) {
+    const { token, household, monday, friday, week, place, marks } = await steakAndSalmonWeek();
+    await place("2026-12-07", (await week()).orders[0].items, true);
+    await friday();
+    // Monday's order holds the oil, so Friday's order is $30 of salmon, under the $35 minimum.
+    const held = [[[["2026-12-11"], [["0.25 cup olive oil", true], ["1 lb salmon", false]], 30, true]], 0];
+    assert.deepEqual(ordersShown(await week()), held);
+
+    if (how === "deleted") await call("DELETE", `/plan/${monday.id}`, { token });
+    else await call("PUT", `/plan/${monday.id}`, { token, body: { date: "2026-12-14", slot: "dinner", recipe_id: monday.recipe_id, title: "Steak" } });
+    if (how === "moved") await place("2026-12-14", (await week("2026-12-14")).orders[0].items, true);
+    // A mark that holds no name is not listed.
+    db.prepare("INSERT INTO grocery_ordered (household_id, week_start, key) VALUES (?, '2026-12-07', 'extra:999999')").run(household);
+
+    // The orders are as they were; the marks are listed by the names they hold, with the remembered price.
+    const before = await week();
+    assert.deepEqual(ordersShown(before), held, how);
+    assert.deepEqual(
+      orderedShown(before),
+      [
+        ["olive oil", 9, false, ["olive oil|tbsp"]],
+        ["steak", 40, false, ["steak|lb@2026-12-07"]],
+      ],
+      how,
+    );
+
+    // "Move these back": the week is as one never ordered from. Only the mark that holds no name
+    // is left, and the next week's order is untouched.
+    const nextWeek = how === "moved" ? orderedShown(await week("2026-12-14")) : [];
+    await place("2026-12-07", before.ordered, false);
+    const after = await week();
+    assert.deepEqual(after.ordered, [], how);
+    assert.deepEqual(ordersShown(after), unordered, how);
+    assert.deepEqual(marks("2026-12-07"), ["extra:999999"], how);
+    assert.deepEqual(orderedShown(await week("2026-12-14")), nextWeek, how);
+    if (how === "moved") assert.deepEqual(marks("2026-12-14"), ["olive oil|tbsp", "steak|lb@2026-12-14"]);
+  }
+});
+
+test("moving a placed order back takes off the marks of its lines ticked off as got", async () => {
+  const { token, week, place, friday, marks } = await steakAndSalmonWeek();
+  await place("2026-12-07", (await week()).orders[0].items, true);
+  await friday();
+  const tick = async (person, unit) => {
+    const item = (await call("GET", "/weeks/2026-12-07/grocery", { token: person })).body.items.find((i) => i.name === "olive oil" && i.unit === unit);
+    await call("PUT", "/weeks/2026-12-07/grocery/check", { token: person, body: { key: item.key, checked: true } });
+  };
+  await tick(token, "tbsp");
+
+  // The ticked-off oil is still held by the order and listed as ordered, with its amount.
+  const before = await week();
+  assert.deepEqual(ordersShown(before), [[[["2026-12-11"], [["0.25 cup olive oil", true], ["1 lb salmon", false]], 30, true]], 0]);
+  assert.deepEqual(orderedShown(before), [
+    ["1 lb steak", 40, false, ["steak|lb@2026-12-07"]],
+    ["1 tbsp olive oil", 9, false, ["olive oil|tbsp"]],
+  ]);
+
+  // "Move these back" takes both marks off: the week is as one with the same oil ticked off and never ordered from.
+  await place("2026-12-07", before.ordered, false);
+  const after = await week();
+  assert.deepEqual(after.ordered, []);
+  assert.deepEqual(marks("2026-12-07"), []);
+  const never = await steakAndSalmonWeek();
+  await never.friday();
+  await tick(never.token, "tbsp");
+  const unordered = ordersShown(await never.week());
+  assert.deepEqual(unordered, [[[["2026-12-07", "2026-12-11"], [["0.25 cup olive oil", false], ["1 lb salmon", false], ["1 lb steak", false]], 79, false]], 0]);
+  assert.deepEqual(ordersShown(after), unordered);
+});
+
+test("marks whose line has gone are listed once for each name they hold, after the listed lines and sorted by name, with the household's price and kind", async () => {
+  const { token } = await signUp();
+  await call("PUT", "/items/fact", { token, body: { name: "steak", price: 40, kind: "household" } });
+  await call("PUT", "/items/fact", { token, body: { name: "tuna", price: 12, kind: "food" } });
+  const recipe = async (title, ingredients_text) => (await call("POST", "/recipes", { token, body: { title, ingredients_text } })).body.recipe;
+  const plan = async (date, { id, title }) => (await call("POST", "/plan", { token, body: { date, slot: "dinner", recipe_id: id, title } })).body.entry;
+  const steak = await recipe("Steak", "1 lb steak\n8 oz egg noodles\n1 egg");
+  const monday = await plan("2026-12-07", steak);
+  const wednesday = await plan("2026-12-09", steak);
+  await plan("2026-12-11", await recipe("Tuna", "1 lb tuna"));
+  const week = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const place = async (items, placed) =>
+    call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: items.flatMap((i) => i.keys), placed } });
+  await place((await week()).orders.flatMap((o) => o.items), true);
+  await call("DELETE", `/plan/${monday.id}`, { token });
+  await call("DELETE", `/plan/${wednesday.id}`, { token });
+
+  // Tuna is still listed and comes first. Monday's and Wednesday's steak is one row holding both marks,
+  // with the remembered price and kind; a name with nothing remembered has no price and is food.
+  const before = await week();
+  assert.deepEqual(
+    before.ordered.map((i) => [i.label, i.day, i.price, i.kind, [...i.keys].sort()]),
+    [
+      ["1 lb tuna", "2026-12-11", 12, "food", ["tuna|lb@2026-12-11"]],
+      ["egg", null, null, "food", ["egg|@2026-12-07", "egg|@2026-12-09"]],
+      ["egg noodle", null, null, "food", ["egg noodle|oz@2026-12-07", "egg noodle|oz@2026-12-09"]],
+      ["steak", null, 40, "household", ["steak|lb@2026-12-07", "steak|lb@2026-12-09"]],
+    ],
+  );
+  // Nothing is left to order, and a gone name with no price is not counted as unknown.
+  assert.deepEqual([before.orders, before.unknown], [[], 0]);
+
+  // "Move these back" takes every mark off.
+  await place(before.ordered, false);
+  assert.deepEqual((await week()).ordered, []);
+});
+
+// An item added to the week of 2026-12-07 and made a staple that is due every week.
+async function weeklyStaple(token, name) {
+  const { extra } = (await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name } })).body;
+  return (await call("POST", "/weeks/2026-12-07/staples", { token, body: { extra_id: extra.id, every: 1 } })).body.staple;
+}
+
+test("marks whose line has gone and whose names differ only in case and plural share one row, spelled as the first mark read", async () => {
+  const { token } = await signUp();
+  const week = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const place = async (keys, placed) => call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys, placed } });
+  // Staples' marks are read by name, ignoring case, so "Green Bean" is read before "green beans",
+  // though it is made second.
+  const second = await weeklyStaple(token, "green beans");
+  const first = await weeklyStaple(token, "Green Bean");
+  await place([`staple:${first.id}`, `staple:${second.id}`], true);
+  for (const { id } of [first, second]) await call("PUT", `/weeks/2026-12-07/staples/${id}`, { token, body: { skipped: true } });
+
+  const { ordered } = await week();
+  assert.deepEqual(
+    ordered.map((i) => [i.name, i.label, [...i.keys].sort()]),
+    [["Green Bean", "Green Bean", [`staple:${first.id}`, `staple:${second.id}`].sort()]],
+  );
+
+  // "Move these back" takes both marks off.
+  await place(ordered[0].keys, false);
+  assert.deepEqual((await week()).ordered, []);
+});
+
+test("a meal marked as had after its order was placed leaves its marks listed, and they can be moved back", async () => {
+  const { token } = await signUp();
+  const week = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const place = async (items, placed) =>
+    call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: items.flatMap((i) => i.keys), placed } });
+  const { recipe } = (await call("POST", "/recipes", { token, body: { title: "Steak", ingredients_text: "1 lb steak\n1 cup rice" } })).body;
+  const { entry } = (await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", recipe_id: recipe.id, title: "Steak" } })).body;
+  await place((await week()).orders.flatMap((o) => o.items), true);
+  const have = (value) => call("PUT", `/plan/${entry.id}/have`, { token, body: { have: value } });
+  await have(true);
+
+  // A fresh line's mark and a once-a-week line's mark.
+  const before = await week();
+  assert.deepEqual(
+    before.ordered.map((i) => [i.label, i.keys]),
+    [
+      ["rice", ["rice|cup"]],
+      ["steak", ["steak|lb@2026-12-07"]],
+    ],
+  );
+
+  // "Move these back" takes both off: with the meal no longer had, both lines are to order again.
+  await place(before.ordered, false);
+  assert.deepEqual((await week()).ordered, []);
+  await have(false);
+  const after = await week();
+  assert.deepEqual(after.ordered, []);
+  assert.deepEqual(after.orders.flatMap((o) => o.items.map((i) => [i.label, i.covered])).sort(), [
+    ["1 cup rice", false],
+    ["1 lb steak", false],
+  ]);
+});
+
+test("a staple skipped after it was ordered leaves its mark listed, and it can be moved back", async () => {
+  const { token } = await signUp();
+  const week = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const place = async (keys, placed) => call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys, placed } });
+  const water = await weeklyStaple(token, "Case of water");
+  const skip = (skipped) => call("PUT", `/weeks/2026-12-07/staples/${water.id}`, { token, body: { skipped } });
+  await place([`staple:${water.id}`], true);
+  await skip(true);
+
+  const before = await week();
+  assert.deepEqual(
+    before.ordered.map((i) => [i.label, i.keys]),
+    [["Case of water", [`staple:${water.id}`]]],
+  );
+
+  // "Move these back" takes it off: no longer skipped, the staple is to order again.
+  await place(before.ordered[0].keys, false);
+  assert.deepEqual((await week()).ordered, []);
+  await skip(false);
+  const after = await week();
+  assert.deepEqual(after.ordered, []);
+  assert.deepEqual(after.orders.flatMap((o) => o.items.map((i) => [i.label, i.covered])), [["Case of water", false]]);
+});
+
+test("the orders response marks the lines an order already placed holds, and their days stay out of the label", async () => {
+  const { token } = await signUp();
+  const orders = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const covered = (week) => week.orders.map((o) => [o.days, o.items.map((i) => [i.label, i.covered]).sort()]);
+  const plan = async (date, slot, title, ingredients_text) => {
+    const recipe = (await call("POST", "/recipes", { token, body: { title, ingredients_text } })).body.recipe;
+    await call("POST", "/plan", { token, body: { date, slot, recipe_id: recipe.id, title } });
+  };
+  for (const [name, price] of [["steak", 40], ["olive oil", 9], ["salmon", 30]]) {
+    await call("PUT", "/items/fact", { token, body: { name, price, kind: "food" } });
+  }
+  await plan("2026-12-07", "dinner", "Steak", "1 lb steak\n1 tbsp olive oil");
+  const monday = (await orders()).orders;
+  assert.deepEqual(covered({ orders: monday }), [[["2026-12-07"], [["1 lb steak", false], ["1 tbsp olive oil", false]].sort()]]);
+  await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: monday[0].items.flatMap((i) => i.keys), placed: true } });
+
+  // Friday needs only a quarter cup of the oil Monday's order holds: the line is listed, marked, and the order has no day to label.
+  await plan("2026-12-11", "dinner", "Oil", "1/4 cup olive oil");
+  const only = await orders();
+  assert.deepEqual(covered(only), [[[], [["0.25 cup olive oil", true]]]]);
+  assert.deepEqual(only.ordered.map((i) => i.covered), [false, false]);
+
+  // With salmon too, the oil is marked and Friday is the order's one day. Fresh steak for Monday
+  // in another unit is held for Monday, so it is marked and does not bring Monday into the label.
+  await plan("2026-12-11", "lunch", "Salmon", "1 lb salmon");
+  await plan("2026-12-07", "lunch", "Steak salad", "8 oz steak");
+  assert.deepEqual(covered(await orders()), [[["2026-12-11"], [["0.25 cup olive oil", true], ["1 lb salmon", false], ["8 oz steak", true]]]]);
+
+  // An item added by hand is a second purchase, so it is not marked.
+  await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name: "Olive oil" } });
+  assert.deepEqual(covered(await orders()), [
+    [["2026-12-11"], [["0.25 cup olive oil", true], ["1 lb salmon", false], ["8 oz steak", true], ["Olive oil", false]]],
+  ]);
+});
+
+test("a line for fresh food on several days is covered only when a placed order holds every one of its days", async () => {
+  const { token } = await signUp();
+  const orders = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const lines = async () => (await orders()).orders.map((o) => [o.items.map((i) => [i.label, i.covered]), o.total, o.short, o.days]);
+  const plan = async (date, title, ingredients_text) => {
+    const recipe = (await call("POST", "/recipes", { token, body: { title, ingredients_text } })).body.recipe;
+    await call("POST", "/plan", { token, body: { date, slot: "dinner", recipe_id: recipe.id, title } });
+  };
+  await call("PUT", "/items/fact", { token, body: { name: "steak", price: 40, kind: "food" } });
+  await plan("2026-12-07", "Monday steak", "1 lb steak");
+  await plan("2026-12-08", "Tuesday steak", "1 lb steak");
+  const first = (await orders()).orders;
+  await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: first.flatMap((o) => o.items.flatMap((i) => i.keys)), placed: true } });
+  assert.deepEqual((await orders()).orders, []);
+
+  // Steak in another unit on the two days the orders hold: one line, covered.
+  await plan("2026-12-07", "Monday salad", "8 oz steak");
+  await plan("2026-12-08", "Tuesday salad", "8 oz steak");
+  assert.deepEqual(await lines(), [[[["16 oz steak", true]], 0, true, []]]);
+
+  // A third day no order holds makes it a purchase still to place, offered with its total.
+  await plan("2026-12-09", "Wednesday salad", "8 oz steak");
+  assert.deepEqual(await lines(), [[[["24 oz steak", false]], 40, false, ["2026-12-09"]]]);
+});
+
+test("a line for fresh food is not covered when an uncovered day comes before a covered one", async () => {
+  const { token } = await signUp();
+  const orders = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const lines = async () => (await orders()).orders.map((o) => [o.items.map((i) => [i.label, i.covered]), o.total, o.short, o.days]);
+  const plan = async (date, title, ingredients_text) => {
+    const recipe = (await call("POST", "/recipes", { token, body: { title, ingredients_text } })).body.recipe;
+    await call("POST", "/plan", { token, body: { date, slot: "dinner", recipe_id: recipe.id, title } });
+  };
+  await call("PUT", "/items/fact", { token, body: { name: "steak", price: 40, kind: "food" } });
+  await plan("2026-12-08", "Tuesday steak", "1 lb steak");
+  const first = (await orders()).orders;
+  await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: first.flatMap((o) => o.items.flatMap((i) => i.keys)), placed: true } });
+
+  // Steak in another unit on Monday, which no order holds, and on Tuesday, which one does.
+  await plan("2026-12-07", "Monday salad", "8 oz steak");
+  await plan("2026-12-08", "Tuesday salad", "8 oz steak");
+  assert.deepEqual(await lines(), [[[["16 oz steak", false]], 40, false, ["2026-12-07"]]]);
 });
 
 test("fresh food for a later day is bought again in that day's order", async () => {
@@ -2192,7 +2911,7 @@ test("deleting an account in a shared household keeps the day's count and forget
   // The same deletion asked twice at once does it once.
   const dee = await signUp();
   const twice = await Promise.all([1, 2].map(() => call("DELETE", "/account", { token: dee.token, body: { password: PASSWORD } })));
-  assert.deepEqual(twice.map((r) => r.status), [200, 200]);
+  assert.deepEqual(twice.map((r) => r.status).sort(), [200, 401]);
 });
 
 test("a session is only started for the account whose password was checked", async () => {
@@ -2207,12 +2926,565 @@ test("a session is only started for the account whose password was checked", asy
   db.prepare("DELETE FROM households WHERE id = ?").run(row.household_id);
   const home = db.prepare("INSERT INTO households DEFAULT VALUES RETURNING id").get().id;
   db.prepare("INSERT INTO users (id, household_id, email, password_hash) VALUES (?, ?, 'newcomer@example.com', 'another hash')").run(row.id, home);
-  assert.equal((await signingIn).status, 401);
+  const refused = await signingIn;
+  assert.equal(refused.status, 401);
+  assert.equal(refused.body.error, "Sign in to continue.", "refused for the replaced row, not because the address was unknown");
   assert.equal(sessions(), 0);
 
   // Signing up answers with a session for the account it made, started before the email was sent.
   const mails = sent.length;
+  let sessionsWhileMailing = null;
+  whileMailing = (mail) => {
+    whileMailing = null;
+    sessionsWhileMailing = db.prepare("SELECT count(*) AS n FROM sessions JOIN users ON users.id = sessions.user_id WHERE users.email = ?").get(mail.to).n;
+  };
   const fresh = await signUp();
   assert.equal(sent.length, mails + 1);
+  assert.equal(sessionsWhileMailing, 1, "the session exists before the confirmation email is awaited");
   assert.equal((await call("GET", "/me", { token: fresh.token })).body.user.email, fresh.email);
+});
+
+test("account deletion answers 401 when the asking session has ended while the password was checked", async () => {
+  clock += 16 * 60_000;
+  const exists = (person) => db.prepare("SELECT count(*) AS n FROM users WHERE email = ?").get(person.email).n;
+
+  // Signed out meanwhile.
+  const out = await signUp();
+  const deleting = call("DELETE", "/account", { token: out.token, body: { password: PASSWORD } });
+  await new Promise((done) => setTimeout(done, 30));
+  assert.equal((await call("POST", "/auth/signout", { token: out.token })).status, 200);
+  assert.equal((await deleting).status, 401);
+  assert.equal(exists(out), 1);
+
+  // A password reset completes meanwhile: it ends every session of the account, as /auth/reset does.
+  const reset = await signUp();
+  const deletingAgain = call("DELETE", "/account", { token: reset.token, body: { password: PASSWORD } });
+  await new Promise((done) => setTimeout(done, 30));
+  db.prepare("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = ?)").run(reset.email);
+  assert.equal((await deletingAgain).status, 401);
+  assert.equal(exists(reset), 1);
+});
+
+test("deleting an account keeps the rows of invitations sent to its address, without the address", async () => {
+  clock += 16 * 60_000;
+  const [ann, ben] = [await signUp(), await signUp()];
+  await verify(ann);
+  assert.equal((await call("POST", "/household/invitations", { token: ann.token, body: { email: ben.email } })).status, 201);
+  const rows = () => db.prepare("SELECT email, closed FROM invitations WHERE invited_by = (SELECT id FROM users WHERE email = ?)").all(ann.email);
+  assert.equal((await call("DELETE", "/account", { token: ben.token, body: { password: PASSWORD } })).status, 200);
+  assert.deepEqual(rows().map((row) => ({ ...row })), [{ email: "", closed: 1 }]);
+});
+
+// Invitation rows made straight in the database, to see what is forgotten.
+function invitationRows(database, now, { household, sender }) {
+  const add = (name, createdAgo, expiresIn, closed) =>
+    database
+      .prepare("INSERT INTO invitations (token_hash, household_id, invited_by, email, created_at, expires_at, closed) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(`${name}-${household}-${sender}`, household, sender, `${name}@example.com`, now - createdAgo, now + expiresIn, closed);
+  const DAY = 86_400_000;
+  add("closed-old", 2 * DAY, 5 * DAY, 1); // forgotten although not out of date
+  add("expired-old", 9 * DAY, -2 * DAY, 0); // forgotten
+  add("closed-today", 3_600_000, 5 * DAY, 1); // kept to count the day's invitations
+  add("expired-today", 2 * DAY, -3_600_000, 0); // created over a day ago and out of date: forgotten
+  add("open-old", 2 * DAY, 5 * DAY, 0); // still open: kept
+}
+const heldNames = (database) => database.prepare("SELECT email FROM invitations ORDER BY email").all().map((r) => r.email.split("@")[0]);
+
+let householdsMade = 0;
+function twoHouseholds(database) {
+  const tag = ++householdsMade;
+  const make = (email) => {
+    const household = database.prepare("INSERT INTO households DEFAULT VALUES RETURNING id").get().id;
+    const sender = database.prepare("INSERT INTO users (household_id, email, password_hash) VALUES (?, ?, 'x') RETURNING id").get(household, email).id;
+    return { household, sender };
+  };
+  return [make(`seeded-a${tag}@example.com`), make(`seeded-b${tag}@example.com`)];
+}
+
+test("old invitations of every household and sender are forgotten when a household is read or an invitation sent", async () => {
+  clock += 16 * 60_000;
+  const [ann, ben] = [await signUp(), await signUp()];
+  await verify(ann);
+  const [other] = twoHouseholds(db);
+  invitationRows(db, clock, other);
+  assert.equal(heldNames(db).length >= 5, true);
+
+  await call("GET", "/household", { token: ben.token });
+  const left = heldNames(db).filter((name) => ["closed-old", "expired-old", "expired-today", "closed-today", "open-old"].includes(name));
+  assert.deepEqual(left, ["closed-today", "open-old"]);
+
+  // The same when one is sent.
+  db.prepare("DELETE FROM invitations").run();
+  invitationRows(db, clock, other);
+  assert.equal((await call("POST", "/household/invitations", { token: ann.token, body: { email: "someone@example.org" } })).status, 201);
+  assert.deepEqual(heldNames(db).filter((name) => name !== "someone"), ["closed-today", "open-old"]);
+});
+
+test("old invitations are forgotten when the server starts", () => {
+  const database = openDb(":memory:");
+  const [one, two] = twoHouseholds(database);
+  const time = Date.parse("2026-12-09T12:00:00Z");
+  invitationRows(database, time, one);
+  invitationRows(database, time, two);
+  createApp({ db: database, mailer: { send: async () => {} }, publicUrl: "http://plates.test", now: () => time });
+  assert.deepEqual(heldNames(database), ["closed-today", "closed-today", "open-old", "open-old"]);
+});
+
+test("old invitations are forgotten on a timer that does not keep the process alive", () => {
+  const database = openDb(":memory:");
+  const [one] = twoHouseholds(database);
+  let time = Date.parse("2026-12-09T12:00:00Z");
+  const app = createApp({ db: database, mailer: { send: async () => {} }, publicUrl: "http://plates.test", now: () => time });
+  invitationRows(database, time, one);
+  assert.equal(heldNames(database).length, 5);
+
+  const timers = [];
+  const stop = app.startTidying(undefined, (fn, every) => {
+    const timer = { fn, every, unref() { this.unreffed = true; } };
+    timers.push(timer);
+    return timer;
+  });
+  assert.deepEqual([timers.length, timers[0].every, timers[0].unreffed], [1, 3_600_000, true]);
+  // Nothing runs until the timer does.
+  assert.equal(heldNames(database).length, 5);
+  timers[0].fn();
+  assert.deepEqual(heldNames(database), ["closed-today", "open-old"]);
+
+  // Later, the closed one is a day old too and is forgotten; the open one is still held.
+  time += 23 * 3_600_000;
+  timers[0].fn();
+  assert.deepEqual(heldNames(database), ["open-old"]);
+  stop();
+});
+
+test("the stop function clears the timer it started", () => {
+  const app = createApp({ db: openDb(":memory:"), mailer: { send: async () => {} }, publicUrl: "http://plates.test" });
+  const timer = { unref() {} };
+  const cleared = [];
+  const stop = app.startTidying(undefined, () => timer, (t) => cleared.push(t));
+  assert.deepEqual(cleared, []);
+  stop();
+  assert.deepEqual(cleared, [timer]);
+  // With the real timer, stopping it leaves nothing to wait for.
+  app.startTidying()();
+});
+
+test("the timer's callback forgets the throttles' old keys", async () => {
+  const time = { now: Date.parse("2026-12-09T12:00:00Z") };
+  const database = openDb(":memory:");
+  const app = createApp({ db: database, mailer: { send: async () => {} }, publicUrl: "http://plates.test", now: () => time.now });
+  const timers = [];
+  app.startTidying(undefined, (fn) => {
+    timers.push(fn);
+    return {};
+  }, () => {});
+  const { signInByEmail, authByAddress, mailByAddress } = app.throttles;
+  for (const throttle of [signInByEmail, authByAddress, mailByAddress]) throttle.take("someone@example.org");
+  timers[0]();
+  for (const throttle of [signInByEmail, authByAddress, mailByAddress]) assert.equal(throttle.size(), 1, "still inside its window");
+  time.now += 16 * 60_000;
+  timers[0]();
+  for (const throttle of [signInByEmail, authByAddress, mailByAddress]) assert.equal(throttle.size(), 0, "past its window");
+});
+
+test("a tidy that fails is logged and does not escape the timer's callback", () => {
+  const database = openDb(":memory:");
+  const app = createApp({ db: database, mailer: { send: async () => {} }, publicUrl: "http://plates.test" });
+  const timers = [];
+  app.startTidying(undefined, (fn) => {
+    timers.push(fn);
+    return {};
+  }, () => {});
+  database.exec("DROP TABLE invitations");
+  const error = console.error;
+  const logged = [];
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    assert.doesNotThrow(() => timers[0]());
+  } finally {
+    console.error = error;
+  }
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /tidy failed/);
+});
+
+test("a throttle forgets keys whose window is over when it is pruned", () => {
+  let time = 1_000;
+  const throttle = createThrottle({ limit: 2, windowMs: 100, now: () => time });
+  throttle.take("a@example.com");
+  time += 50;
+  throttle.take("b@example.com");
+  throttle.prune();
+  assert.equal(throttle.size(), 2);
+  time += 60;
+  throttle.prune();
+  assert.equal(throttle.size(), 1);
+  time += 100;
+  throttle.prune();
+  assert.equal(throttle.size(), 0);
+});
+
+test("a column is added and filled together, or not at all", () => {
+  const database = new DatabaseSync(":memory:");
+  database.exec("CREATE TABLE things (id INTEGER PRIMARY KEY); INSERT INTO things DEFAULT VALUES;");
+  assert.throws(() => addColumn(database, "things", "size", "INTEGER", "UPDATE things SET missing_column = 1"));
+  assert.equal(database.prepare("PRAGMA table_info(things)").all().some((c) => c.name === "size"), false);
+
+  // Tried again, it is added and filled.
+  addColumn(database, "things", "size", "INTEGER", "UPDATE things SET size = 7");
+  assert.equal(database.prepare("SELECT size FROM things").get().size, 7);
+  // Already there: left as it is.
+  addColumn(database, "things", "size", "INTEGER", "UPDATE things SET size = 9");
+  assert.equal(database.prepare("SELECT size FROM things").get().size, 7);
+});
+
+test("opening a database that already has every column takes no write lock", () => {
+  const dir = mkdtempSync(join(tmpdir(), "plates-db-"));
+  const path = join(dir, "plates.db");
+  const first = openDb(path);
+  first.close();
+  const writer = new DatabaseSync(path);
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    const started = Date.now();
+    const second = openDb(path);
+    assert.ok(Date.now() - started < 2000, "did not wait for the writer");
+    second.close();
+  } finally {
+    writer.exec("ROLLBACK");
+    writer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The real SDK client, with the network replaced by a stand-in that answers every request with `message`.
+function clientAnswering(message) {
+  const seen = [];
+  const fetch = async (url, init) => {
+    seen.push({ url: String(url), headers: new Headers(init.headers), body: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ id: "msg_1", type: "message", role: "assistant", model: "stand-in", ...message }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  return { client: new Anthropic({ apiKey: "stand-in", fetch, maxRetries: 0 }), seen };
+}
+
+const reply = (text, stop_reason, output_tokens = 7) => ({
+  content: [{ type: "text", text }],
+  stop_reason,
+  usage: { input_tokens: 31, output_tokens },
+});
+
+test("an answer cut off at the token limit gives the cut-short message with the call's token use, for each kind of call", async () => {
+  const cut = reply('{"ideas":[{"saved":null,"missing":[],"title":"Len', "max_tokens", 8000);
+  const usage = { input_tokens: 31, output_tokens: 8000 };
+  const rejected = async (run, message) => {
+    const err = await run().then(
+      () => assert.fail("expected a refusal"),
+      (e) => e,
+    );
+    assert.ok(err instanceof AiError, `${err}`);
+    assert.match(err.message, message);
+    assert.deepEqual(err.usage, usage);
+  };
+  await rejected(() => createSuggester({ client: clientAnswering(cut).client })({ onHand: "lentils", planned: [], favorites: [], saved: [], most: 3 }), /cut short/);
+  await rejected(() => createSuggester({ client: clientAnswering(cut).client })({ tastes: "vegetarian", planned: [], most: 3 }), /cut short/);
+  await rejected(() => createPricer({ client: clientAnswering(cut).client })({ items: ["2 lb chicken"] }), /cut short/);
+
+  // The same when the stop reason says the answer ended but its text is not the answer asked for.
+  const broken = reply('{"ideas":[{"saved":null,', "end_turn", 12);
+  const err = await createSuggester({ client: clientAnswering(broken).client })({ onHand: "x", planned: [], favorites: [], saved: [], most: 3 }).catch((e) => e);
+  assert.ok(err instanceof AiError);
+  assert.deepEqual(err.usage, { input_tokens: 31, output_tokens: 12 });
+
+  // A refusal keeps its token use too.
+  const refused = await createPricer({ client: clientAnswering(reply("", "refusal", 3)).client })({ items: ["x"] }).catch((e) => e);
+  assert.ok(refused instanceof AiError);
+  assert.deepEqual(refused.usage, { input_tokens: 31, output_tokens: 3 });
+});
+
+test("a call that returns a whole answer is read the way the SDK's parse helper read it, with the structured-output header", async () => {
+  const { client, seen } = clientAnswering(reply(JSON.stringify({ items: [{ number: 1, price: 3.456, kind: "food" }] }), "end_turn", 5));
+  const out = await createPricer({ client })({ items: ["milk"] });
+  assert.deepEqual(out.items, [{ price: 3.46, kind: "food" }]);
+  assert.deepEqual(out.usage, { input_tokens: 31, output_tokens: 5 });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].body.output_config.format.type, "json_schema");
+});
+
+test("each call asks for structured output and says so in its beta header", async () => {
+  const beta = async (answer, run) => {
+    const { client, seen } = clientAnswering(answer);
+    await run(client);
+    assert.equal(seen.length, 1);
+    return seen[0].headers.get("anthropic-beta");
+  };
+  const ideas = reply(JSON.stringify({ ideas: [] }), "end_turn");
+  const dinners = reply(JSON.stringify({ dinners: [] }), "end_turn");
+  const prices = reply(JSON.stringify({ items: [] }), "end_turn");
+  const both = "server-side-fallback-2026-07-01,structured-outputs-2025-12-15";
+  assert.equal(await beta(ideas, (client) => createSuggester({ client })({ onHand: "x", planned: [], favorites: [], saved: [], most: 3 })), both);
+  assert.equal(await beta(dinners, (client) => createSuggester({ client })({ tastes: "x", planned: [], most: 3 })), both);
+  assert.equal(await beta(prices, (client) => createPricer({ client })({ items: ["x"] })), "structured-outputs-2025-12-15");
+});
+
+test("a suggestion call that was cut short keeps its token use on the day's count, on every route that asks Claude", async () => {
+  const person = await signUp();
+  const { token } = person;
+  await verify(person);
+  const usage = { input_tokens: 31, output_tokens: 8000 };
+  const lastCall = (purpose) =>
+    db.prepare("SELECT input_tokens, output_tokens FROM ai_calls WHERE user_id = (SELECT id FROM users WHERE email = ?) AND purpose = ? ORDER BY id DESC LIMIT 1").get(person.email, purpose);
+
+  suggestAnswer = () => {
+    throw new AiError("The meal planner's answer was cut short. Try again.", usage);
+  };
+  try {
+    const onHand = await call("POST", "/weeks/2026-12-07/suggest", { token, body: { on_hand: "lentils" } });
+    assert.equal(onHand.status, 502);
+    assert.match(onHand.body.error, /cut short/);
+    assert.deepEqual({ ...lastCall("suggest") }, usage);
+
+    await call("POST", "/plan", { token, body: { date: "2026-12-10", slot: "lunch", title: "Soup" } });
+    const dinners = await call("POST", "/weeks/2026-12-07/suggest/dinners", { token, body: { tastes: "vegetarian", today: "2026-12-09" } });
+    assert.equal(dinners.status, 502);
+    assert.deepEqual({ ...lastCall("suggest") }, usage);
+  } finally {
+    suggestAnswer = null;
+  }
+
+  await call("POST", "/plan", { token, body: { date: "2026-12-07", slot: "dinner", title: "Quesadillas cut short" } });
+  whilePricing = () => {
+    throw new AiError("The price estimate was cut short. Try again.", usage);
+  };
+  try {
+    const priced = await call("POST", "/weeks/2026-12-07/orders/estimate", { token });
+    assert.equal(priced.status, 502);
+    assert.match(priced.body.error, /cut short/);
+    assert.deepEqual({ ...lastCall("price") }, usage);
+  } finally {
+    whilePricing = null;
+  }
+});
+
+test("a suggestion answer with every field past its limit, as 8,000 tokens can hold it, is tidied into what placing it accepts", async () => {
+  const long = (n, c = "a") => c.repeat(n);
+  // The first dinner is past the count limits too; the rest stay small enough for 8,000 tokens.
+  const dinner = (i, n_ing = 3, n_steps = 2, step_len = 1500) => ({
+    title: ` ${long(150)} ${i} `,
+    servings: 0,
+    ingredients: Array.from({ length: n_ing }, (_, n) => ({ quantity: n === 0 ? 1e9 : 2.5, unit: ` ${long(40)} `, name: ` ${long(150)}${n} `, section: "pantry" })),
+    steps: Array.from({ length: n_steps }, () => ` ${long(step_len)} `),
+  });
+  const { client } = clientAnswering(reply(JSON.stringify({ dinners: Array.from({ length: 9 }, (_, i) => (i === 0 ? dinner(i, 150, 70, 100) : dinner(i))) }), "end_turn"));
+  const { ideas } = await createSuggester({ client })({ tastes: "anything", planned: [], most: 7 });
+  assert.equal(ideas.length, 7, "no more than were asked for");
+  assert.equal(ideas[0].ingredients.length, LIMITS.ingredientsPerRecipe);
+  assert.equal(ideas[0].steps.length, 50);
+  assert.equal(ideas[0].servings, null, "an amount out of range is left unsaid, not made up");
+  assert.equal(ideas[0].title.length, 120);
+  assert.equal(ideas[0].ingredients[0].name.length, 120);
+
+  const { token } = await signUp();
+  const days = ["07", "08", "09", "10", "11", "12", "13"];
+  const meals = ideas.map(({ saved, missing, ...idea }, i) => ({ ...idea, recipe_id: null, date: `2026-12-${days[i]}`, slot: "dinner" }));
+  const placed = await call("POST", "/plan/accept", { token, body: { week: "2026-12-07", from: "tastes", meals } });
+  assert.equal(placed.status, 201, JSON.stringify(placed.body));
+  assert.equal(placed.body.entries.length, 7);
+});
+
+test("a failure to record a cut-short call's token use does not replace its answer", async () => {
+  const person = await signUp();
+  await verify(person);
+  suggestAnswer = () => {
+    throw new AiError("The meal planner's answer was cut short. Try again.", { input_tokens: 31, output_tokens: 8000 });
+  };
+  db.exec("CREATE TRIGGER no_usage_writes BEFORE UPDATE ON ai_calls BEGIN SELECT RAISE(ABORT, 'usage write refused'); END");
+  const logged = [];
+  const error = console.error;
+  console.error = (...args) => void logged.push(args.join(" "));
+  try {
+    const answer = await call("POST", "/weeks/2026-12-07/suggest", { token: person.token, body: { on_hand: "lentils" } });
+    assert.equal(answer.status, 502);
+    assert.match(answer.body.error, /cut short/);
+  } finally {
+    console.error = error;
+    db.exec("DROP TRIGGER no_usage_writes");
+    suggestAnswer = null;
+  }
+  assert.ok(logged.some((line) => /usage not recorded/.test(line) && /usage write refused/.test(line)), "the write failure is logged");
+});
+
+// Runs one request and returns its answer, what it logged as errors, and the
+// call rows it added. With `refuseUsage`, the database refuses the write of the
+// token counts.
+async function watchUsage(request, { refuseUsage = false } = {}) {
+  const last = db.prepare("SELECT coalesce(max(id), 0) AS id FROM ai_calls").get().id;
+  if (refuseUsage) db.exec("CREATE TRIGGER no_usage_writes BEFORE UPDATE ON ai_calls BEGIN SELECT RAISE(ABORT, 'usage write refused'); END");
+  const logged = [];
+  const error = console.error;
+  console.error = (...args) => void logged.push(args.join(" "));
+  try {
+    const answer = await request();
+    const calls = db
+      .prepare("SELECT input_tokens, output_tokens FROM ai_calls WHERE id > ? ORDER BY id")
+      .all(last)
+      .map((row) => ({ ...row }));
+    return { answer, logged, calls };
+  } finally {
+    console.error = error;
+    if (refuseUsage) db.exec("DROP TRIGGER no_usage_writes");
+  }
+}
+
+// The same suggestion request with the token counts written and then refused.
+async function answersWithoutUsage(path, body) {
+  const person = await signUp();
+  await verify(person);
+  const ask = () => call("POST", path, { token: person.token, body });
+
+  const written = await watchUsage(ask);
+  assert.equal(written.answer.status, 200);
+  assert.ok(written.answer.body.ideas.length > 0);
+  assert.deepEqual(written.calls, [{ input_tokens: 10, output_tokens: 20 }]);
+  assert.deepEqual(written.logged, []);
+
+  const refused = await watchUsage(ask, { refuseUsage: true });
+  assert.deepEqual(refused.answer, written.answer);
+  assert.deepEqual(refused.calls, [{ input_tokens: 0, output_tokens: 0 }], "the call is still counted");
+  assert.ok(refused.logged.some((line) => /usage not recorded/.test(line) && /usage write refused/.test(line)), "the write failure is logged");
+}
+
+test("a failure to record token use still returns the meals suggested from what is on hand", async () => {
+  await answersWithoutUsage("/weeks/2026-12-07/suggest", { on_hand: "lentils" });
+});
+
+test("a failure to record token use still returns the dinners suggested from tastes", async () => {
+  await answersWithoutUsage("/weeks/2026-12-07/suggest/dinners", { tastes: "vegetarian", today: "2026-12-09" });
+});
+
+test("a failure to record token use still saves and answers a price estimate", async () => {
+  // A household for each request: an item with a price is not asked about again.
+  const estimate = async (options) => {
+    const person = await signUp();
+    await verify(person);
+    await call("POST", "/plan", { token: person.token, body: { date: "2026-12-09", slot: "dinner", title: "Pizza night" } });
+    const run = await watchUsage(() => call("POST", "/weeks/2026-12-07/orders/estimate", { token: person.token }), options);
+    const orders = await call("GET", "/weeks/2026-12-07/orders", { token: person.token });
+    return { ...run, prices: orders.body.orders.flatMap((order) => order.items.map((item) => item.price)) };
+  };
+
+  const written = await estimate();
+  assert.deepEqual(written.answer, { status: 200, body: { estimated: 1 } });
+  assert.deepEqual(written.calls, [{ input_tokens: 5, output_tokens: 6 }]);
+  assert.deepEqual(written.logged, []);
+  assert.deepEqual(written.prices, [10]);
+
+  const refused = await estimate({ refuseUsage: true });
+  assert.deepEqual(refused.answer, written.answer);
+  assert.deepEqual(refused.calls, [{ input_tokens: 0, output_tokens: 0 }], "the call is still counted");
+  assert.ok(refused.logged.some((line) => /usage not recorded/.test(line) && /usage write refused/.test(line)), "the write failure is logged");
+  assert.deepEqual(refused.prices, [10]);
+});
+
+test("sign-in answers with the household the person is in once the password is checked", async () => {
+  clock += 16 * 60_000;
+  const person = await signUp();
+  const row = db.prepare("SELECT * FROM users WHERE email = ?").get(person.email);
+
+  const signingIn = call("POST", "/auth/signin", { body: { email: person.email, password: PASSWORD } });
+  await new Promise((done) => setTimeout(done, 30));
+  const moved = db.prepare("INSERT INTO households (week_starts_on, order_minimum) VALUES (0, 50) RETURNING id").get().id;
+  db.prepare("UPDATE users SET household_id = ? WHERE id = ?").run(moved, row.id);
+  db.prepare("DELETE FROM households WHERE id = ?").run(row.household_id);
+
+  const answer = await signingIn;
+  assert.equal(answer.status, 200);
+  assert.deepEqual({ ...answer.body.user }, { id: row.id, email: person.email, email_verified: false, week_starts_on: 0, order_minimum: 50, shared: false });
+});
+
+test("two sign-ups for one address at the same moment answer 201 and 409", async () => {
+  clock += 16 * 60_000;
+  const email = "twice@example.com";
+  const both = await Promise.all([1, 2].map(() => call("POST", "/auth/signup", { body: { email, password: PASSWORD } })));
+  assert.deepEqual(both.map((r) => r.status).sort(), [201, 409]);
+  assert.equal(both.find((r) => r.status === 409).body.error, "That email already has an account. Sign in instead.");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM users WHERE email = ?").get(email).n, 1);
+  // The refused sign-up leaves no household behind.
+  assert.equal(db.prepare("SELECT count(*) AS n FROM households WHERE NOT EXISTS (SELECT 1 FROM users WHERE household_id = households.id)").get().n, 0);
+});
+
+test("a price estimate is not saved once the session that asked has ended", async () => {
+  clock += 16 * 60_000;
+  const person = await signUp();
+  await verify(person);
+  // A second session, so that ending the first is not the same as having no session at all.
+  assert.equal((await call("POST", "/auth/signin", { body: { email: person.email, password: PASSWORD } })).status, 200);
+  await call("POST", "/plan", { token: person.token, body: { date: "2026-12-07", slot: "dinner", title: "Halibut" } });
+  const household = db.prepare("SELECT household_id AS id FROM users WHERE email = ?").get(person.email).id;
+  const facts = () => db.prepare("SELECT count(*) AS n FROM item_facts WHERE household_id = ?").get(household).n;
+  whilePricing = async () => {
+    whilePricing = null;
+    assert.equal((await call("POST", "/auth/signout", { token: person.token })).status, 200);
+  };
+  const estimate = await call("POST", "/weeks/2026-12-07/orders/estimate", { token: person.token });
+  assert.deepEqual([estimate.status, estimate.body.estimated], [200, 0]);
+  assert.equal(facts(), 0);
+
+  // The same call with the session intact saves its answer.
+  const again = await signUp();
+  await verify(again);
+  await call("POST", "/plan", { token: again.token, body: { date: "2026-12-07", slot: "dinner", title: "Halibut" } });
+  assert.equal((await call("POST", "/weeks/2026-12-07/orders/estimate", { token: again.token })).body.estimated, 1);
+});
+
+test("a call's token use is recorded on that call and no other, whether it is a suggestion or a price, even if its maker has left", async () => {
+  clock += 16 * 60_000;
+  const person = await signUp();
+  await verify(person);
+  const user = db.prepare("SELECT id, household_id FROM users WHERE email = ?").get(person.email);
+  const utcDay = new Date(clock).toISOString().slice(0, 10);
+  const spare = () =>
+    db.prepare("INSERT INTO ai_calls (household_id, user_id, utc_day, purpose) VALUES (?, ?, ?, 'suggest') RETURNING id").get(user.household_id, user.id, utcDay).id;
+  const tokens = (id) => ({ ...db.prepare("SELECT input_tokens, output_tokens FROM ai_calls WHERE id = ?").get(id) });
+  const empty = { input_tokens: 0, output_tokens: 0 };
+  const newest = () => db.prepare("SELECT max(id) AS id FROM ai_calls").get().id;
+
+  // Counted rows with nothing recorded, one made before the call and one after.
+  const before = spare();
+  assert.equal((await call("POST", "/weeks/2026-12-07/suggest", { token: person.token, body: { on_hand: "rice" } })).status, 200);
+  const suggested = newest();
+  const after = spare();
+  assert.deepEqual(tokens(suggested), { input_tokens: 10, output_tokens: 20 });
+  assert.deepEqual([tokens(before), tokens(after)], [empty, empty]);
+
+  // A price estimate records its own use: the stand-in answers with 5 and 6.
+  await call("POST", "/plan", { token: person.token, body: { date: "2026-12-07", slot: "dinner", title: "Halibut" } });
+  assert.equal((await call("POST", "/weeks/2026-12-07/orders/estimate", { token: person.token })).status, 200);
+  const priced = newest();
+  assert.notEqual(priced, after);
+  assert.deepEqual(tokens(priced), { input_tokens: 5, output_tokens: 6 });
+  assert.deepEqual([tokens(before), tokens(after), tokens(suggested)], [empty, empty, { input_tokens: 10, output_tokens: 20 }]);
+
+  // A call whose maker deletes their account while it is in flight keeps its use.
+  const leaver = await signUp();
+  await verify(leaver);
+  await call("POST", "/plan", { token: leaver.token, body: { date: "2026-12-07", slot: "dinner", title: "Cod" } });
+  // Someone else stays in the household, so its calls stay with it.
+  db.prepare("INSERT INTO users (household_id, email, password_hash) SELECT household_id, 'stays@example.com', 'x' FROM users WHERE email = ?").run(leaver.email);
+  whilePricing = async () => {
+    whilePricing = null;
+    assert.equal((await call("DELETE", "/account", { token: leaver.token, body: { password: PASSWORD } })).status, 200);
+  };
+  await call("POST", "/weeks/2026-12-07/orders/estimate", { token: leaver.token });
+  const left = newest();
+  assert.deepEqual(
+    { ...db.prepare("SELECT user_id, input_tokens, output_tokens FROM ai_calls WHERE id = ?").get(left) },
+    { user_id: null, input_tokens: 5, output_tokens: 6 },
+  );
+
+  // An id freed by deleting the newest call is not given to the next one.
+  db.prepare("DELETE FROM ai_calls WHERE id = ?").run(left);
+  assert.ok(spare() > left);
 });

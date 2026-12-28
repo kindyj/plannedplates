@@ -22,6 +22,8 @@ export function mergeLines(items) {
       merged.set(item.group, { ...item, keys: [...item.keys] });
     } else {
       known.keys.push(...item.keys);
+      // One line for several days is covered only when every day of it is.
+      if (known.covered !== undefined) known.covered = known.covered && item.covered === true;
       // A day with no amount adds nothing to the amount shown.
       if (item.quantity != null) known.quantity = (known.quantity ?? 0) + item.quantity;
     }
@@ -37,6 +39,12 @@ function holds(bought, item) {
   return item.fresh ? bought.get(item.fact)?.has(item.day) === true : bought.has(item.fact);
 }
 
+// A line that counts as nothing in an order's total: one an order already
+// placed holds, unless it was added by hand.
+function covered(bought, item) {
+  return !item.added && holds(bought, item);
+}
+
 // A remembered price is the price of buying the thing once, and it is kept
 // per name (`fact`). So within an order a name is counted once, however many
 // days or units it is listed in, and what an order already placed holds counts
@@ -47,7 +55,7 @@ function total(items, bought) {
   const counted = new Set();
   let sum = 0;
   for (const item of items) {
-    if (counted.has(item.fact) || (!item.added && holds(bought, item))) continue;
+    if (counted.has(item.fact) || covered(bought, item)) continue;
     counted.add(item.fact);
     sum += item.price ?? 0;
   }
@@ -59,7 +67,9 @@ function total(items, bought) {
 // when it belongs to no day), a `group` shared by lines for the same thing on
 // different days, the `fact` its price is remembered under, the `keys` it is
 // marked as ordered by, a `quantity`, `fresh` when it is fresh food bought for
-// its own day, and `added` when it was added by hand. `bought` is what orders
+// its own day, and `added` when it was added by hand. Each line comes back
+// with `covered`: whether it counts as nothing in its order's total. An
+// order's `days` are the days of its dated lines that do count. `bought` is what orders
 // already placed hold: each name, with the days it is held for as fresh food.
 //
 // The first order holds the first day's food, every household item and
@@ -96,6 +106,8 @@ export function buildOrders({ days, items, bought = new Map(), minimum, target }
   }
   return orders.map((order) => {
     const sum = total(order.items, bought);
-    return { days: order.days, items: mergeLines(order.items), total: sum, short: sum < minimum };
+    const items = order.items.map((item) => ({ ...item, covered: covered(bought, item) }));
+    const days = order.days.filter((day) => items.some((item) => dated(item) && item.day === day && !item.covered));
+    return { days, items: mergeLines(items), total: sum, short: sum < minimum };
   });
 }

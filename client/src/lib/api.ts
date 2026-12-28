@@ -1,6 +1,8 @@
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 
+import { pluralUnit } from './plural.mjs';
+
 // On the website the API is the page's own origin. The iPhone app has no
 // origin, so it is built with the site's address.
 const BASE = process.env.EXPO_PUBLIC_API_URL ?? (Platform.OS === 'web' ? '' : 'https://plannedplates.com');
@@ -54,7 +56,8 @@ export type Every = 1 | 2 | 4;
 export type Staple = { id: number; name: string; section: string; every: Every; checked: boolean; skipped: boolean };
 // A line of the week's list as it is ordered. price_set means the person gave the price.
 // keys are the list lines it stands for, which is what marking it as ordered sends.
-export type OrderItem = { key: string; keys: string[]; name: string; label: string; day: string | null; price: number | null; price_set: boolean; kind: 'food' | 'household' };
+// covered means an order already placed holds it, so it counts as nothing in its order's total.
+export type OrderItem = { key: string; keys: string[]; name: string; label: string; day: string | null; price: number | null; price_set: boolean; kind: 'food' | 'household'; covered: boolean };
 export type Orders = {
   minimum: number;
   // How many different things have no price or kind yet.
@@ -139,5 +142,5 @@ export function formatIngredient(i: Ingredient) {
   const fraction = fractions[String(Math.round((i.quantity - whole) * 100) / 100)];
   const amount =
     i.quantity === whole ? String(whole) : fraction ? `${whole ? `${whole} ` : ''}${fraction}` : String(Math.round(i.quantity * 100) / 100);
-  return [amount, i.unit, i.name].filter(Boolean).join(' ');
+  return [amount, pluralUnit(i.unit, i.quantity), i.name].filter(Boolean).join(' ');
 }

@@ -17,6 +17,12 @@ if [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 
+git fetch --quiet origin main
+if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+  echo "Local main is not the same commit as origin/main. Pull if it is behind; move any commit of your own to a branch for review. Only reviewed, merged code is deployed." >&2
+  exit 1
+fi
+
 npm test
 (cd client && npm ci && npx expo export --platform web)
 

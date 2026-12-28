@@ -29,9 +29,13 @@ CREATE TABLE IF NOT EXISTS invitations (
   email TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
-  -- 1 once it is accepted or withdrawn. The row is kept for a day so that
-  -- invitations sent can be counted, and it moves with the person who sent
-  -- it when they change household.
+  -- 1 once it is accepted or withdrawn, when a newer invitation to the same
+  -- address replaces it, when its email could not be sent, when the person who
+  -- sent it changes household, or when an account is deleted that had its
+  -- address (its email is then emptied). The row is deleted a day after it
+  -- was sent once it is closed or out of date; until then it counts as one of
+  -- the sender's invitations of the day, and it moves with the sender when
+  -- they change household.
   closed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS users_household ON users(household_id);
@@ -96,8 +100,10 @@ CREATE TABLE IF NOT EXISTS grocery_extras (
 );
 CREATE INDEX IF NOT EXISTS extras_household_week ON grocery_extras(household_id, week_start);
 
+-- AUTOINCREMENT: a call's id is never given to a later call, even after the
+-- call's row is deleted.
 CREATE TABLE IF NOT EXISTS ai_calls (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
   utc_day TEXT NOT NULL,
   input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -154,26 +160,34 @@ CREATE INDEX IF NOT EXISTS staple_rhythms ON staple_weeks(staple_id, week_start)
 `;
 
 // WAL needs shared memory, which a network disk cannot give (Azure App
-// Service's /home is one), so a host can pick another mode with SQLITE_JOURNAL.
+// Service's /home is one), so a host can pick another mode with SQLITE_JOURNAL,
+// in any letter case.
 export function openDb(path, journalMode = "WAL") {
-  if (!/^(WAL|DELETE|TRUNCATE)$/.test(journalMode)) throw new Error(`Unknown journal mode: ${journalMode}`);
+  const mode = journalMode.toUpperCase();
+  if (!/^(WAL|DELETE|TRUNCATE)$/.test(mode)) throw new Error(`Unknown journal mode: ${journalMode}`);
   const db = new DatabaseSync(path);
   db.exec("PRAGMA foreign_keys = ON");
   // Wait for another connection's lock instead of failing at once: adding a
   // column or an index at startup needs the write lock, and the process being
   // replaced may still hold the database.
   db.exec("PRAGMA busy_timeout = 5000");
-  if (path !== ":memory:") db.exec(`PRAGMA journal_mode = ${journalMode}`);
-  db.exec(SCHEMA);
-  for (const [table, column, definition, fill] of ADDED_COLUMNS) addColumn(db, table, column, definition, fill);
-  db.exec(ADDED_INDEXES);
+  try {
+    if (path !== ":memory:") db.exec(`PRAGMA journal_mode = ${mode}`);
+    db.exec(SCHEMA);
+    for (const [table, column, definition, fill] of ADDED_COLUMNS) addColumn(db, table, column, definition, fill);
+    numberAiCallsForGood(db);
+    db.exec(ADDED_INDEXES);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   return db;
 }
 
 // Columns added after the first version. CREATE TABLE IF NOT EXISTS leaves an
 // existing table as it is, so each of these is added to it here, once. A new
 // column goes in this list, not in SCHEMA.
-const ADDED_COLUMNS = [
+export const ADDED_COLUMNS = [
   // Who made a counted Claude call, so that a person's calls for the day are
   // theirs whichever household they are in. Empty once that person's account
   // is deleted. The fourth entry fills the column for the rows already there,
@@ -213,18 +227,64 @@ const ADDED_INDEXES = `CREATE INDEX IF NOT EXISTS ai_calls_user_day ON ai_calls(
 CREATE INDEX IF NOT EXISTS extras_entry ON grocery_extras(entry_id) WHERE entry_id IS NOT NULL;`;
 
 
-function addColumn(db, table, column, definition, fill) {
-  const present = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
-  if (present) return;
-  try {
+// Adding the column and filling it are one transaction, so a column that is
+// there has been filled. A column that is already there takes no lock, so a
+// normal start does not wait for another writer. When one is missing, the lock
+// is taken and the column looked for again, because another process opening the
+// same database may have added it while this one waited.
+export function addColumn(db, table, column, definition, fill) {
+  const has = () => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
+  if (has()) return;
+  transaction(db, () => {
+    if (has()) return;
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
     // Fills the new column for the rows already there, once.
     if (fill) db.exec(fill);
-  } catch (err) {
-    // Another process opening the same database added it between the check
-    // and here: that is the outcome wanted.
-    if (!/duplicate column name/i.test(err.message)) throw err;
-  }
+  });
+}
+
+// The columns the rebuild copies, in the order the new table lists them. A
+// table made by any version of this file has these and no others.
+const AI_CALLS_COLUMNS = ["id", "household_id", "utc_day", "input_tokens", "output_tokens", "user_id", "purpose"];
+
+// A table made before ids were never reused has no AUTOINCREMENT. This remakes
+// it with the same rows, ids and columns, once; a table that has it is left
+// alone without taking the write lock. It runs after the columns of
+// ADDED_COLUMNS are there, so the table copied is the same for a database of
+// any age. The copy names its columns, because a file's columns can be in
+// another order than the new table's; a column outside the list would be left
+// out of the copy, so it stops the rebuild instead. table_xinfo is read, not
+// table_info, because table_info leaves out generated columns. Nothing references
+// ai_calls, so dropping the old table cannot reach a row of another table; the
+// new table's own reference to households is checked as its rows are copied,
+// and all of it, the table's indexes included, is one transaction, so a
+// failure leaves the old table as it was.
+export function numberAiCallsForGood(db) {
+  const needed = () => !/AUTOINCREMENT/i.test(db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ai_calls'").get().sql);
+  if (!needed()) return;
+  transaction(db, () => {
+    if (!needed()) return;
+    const found = db.prepare("PRAGMA table_xinfo(ai_calls)").all().map((c) => c.name);
+    const other = found.filter((name) => !AI_CALLS_COLUMNS.includes(name));
+    if (other.length) throw new Error(`ai_calls has a column the rebuild does not copy: ${other.join(", ")}`);
+    const list = AI_CALLS_COLUMNS.join(", ");
+    db.exec(`
+      CREATE TABLE ai_calls_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        household_id INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+        utc_day TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        user_id INTEGER,
+        purpose TEXT NOT NULL DEFAULT 'suggest' CHECK (purpose IN ('suggest', 'price'))
+      );
+      INSERT INTO ai_calls_new (${list}) SELECT ${list} FROM ai_calls ORDER BY id;
+      DROP TABLE ai_calls;
+      ALTER TABLE ai_calls_new RENAME TO ai_calls;
+      CREATE INDEX ai_calls_household_day ON ai_calls(household_id, utc_day);
+      CREATE INDEX ai_calls_user_day ON ai_calls(user_id, utc_day);
+    `);
+  });
 }
 
 // Runs fn inside one transaction. fn must be synchronous: a transaction held

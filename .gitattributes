@@ -1,1 +1,4 @@
 * text=auto eol=lf
+
+# The commit id is written into this file when scripts/deploy.sh archives HEAD.
+server/commit.js export-subst
