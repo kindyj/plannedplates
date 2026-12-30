@@ -466,7 +466,7 @@ The lines add up to 468. Slices 1 to 10 are step 2 of the issue (slice 2, the sc
 
 **Waits on.** Slices 13 and 14 deployed. The app's database and its two logins. Questions 5, 8, 9 and 10. The owner.
 
-**Makes untrue.** `docs/hosting.md`: "`SQLITE_JOURNAL=DELETE` is required here"; `DATA_DIR` and `SQLITE_JOURNAL` in "Settings"; "Backups" (what is copied, when and how); "Is there a recent backup?"; "Restoring"; in "Unattended deploys", whatever then makes a database change wait for a recent backup; "Backups are built and not switched on".
+**Makes untrue.** `docs/hosting.md`: "`SQLITE_JOURNAL=DELETE` is required here"; `DATA_DIR` and `SQLITE_JOURNAL` in "Settings"; "Backups" (what is copied, when and how); "Is there a recent backup?"; "Restoring"; in "Unattended deploys", whatever then makes a database change wait for a recent backup.
 
 ### Slice 16. Remove SQLite and the file backup
 
@@ -721,7 +721,7 @@ These are open in the issue and in the decisions. No option is chosen here.
 5. What is each of the two logins for, and which one runs the migrations? What is the setting called, how does the app prove who it is to the database server, and how does the owner put that on the host (`scripts/set-key.ps1` handles two providers' keys only)?
 6. What does the app answer when typed text holds a NUL character, which PostgreSQL's `text` cannot store? What does the copy do with a stored one?
 7. Does a route that only reads, with several statements, read them in one transaction? Every transaction takes the app's advisory lock.
-8. What makes the nightly dump, where is it kept and for how long, and how does the app learn its age? Is "the health route" today's `/api/backup` or a new address? Is the file backup, built and not switched on (`docs/hosting.md`, "Not in place yet"), to be switched on before the switch?
+8. What makes the nightly dump, where is it kept and for how long, and how does the app learn its age? Is "the health route" today's `/api/backup` or a new address?
 9. Where does the copy run: on the host beside the live file, or elsewhere on a copy of it? How is the site kept from writing meanwhile, and how long may it be closed?
 10. What does "held" mean, in days or in checks? If the site is pointed back at SQLite, what becomes of what people did on PostgreSQL? What becomes of the old file on the host, and of any copies of it in storage, once the switch has held?
 11. What does `npm start` use on a developer's machine once SQLite is gone? The decision speaks of tests only.
