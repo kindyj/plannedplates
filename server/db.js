@@ -1,6 +1,4 @@
 import { DatabaseSync } from "node:sqlite";
-import { addDays, weekStartOf } from "./dates.js";
-import { groceryKey } from "./ingredients.js";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS households (
@@ -176,12 +174,8 @@ export function openDb(path, journalMode = "WAL") {
   try {
     if (path !== ":memory:") db.exec(`PRAGMA journal_mode = ${mode}`);
     db.exec(SCHEMA);
-    // A change made in code runs after the rebuild, so that a start the rebuild
-    // stops has removed no rows.
-    const inCode = ([, , , fill]) => typeof fill === "function";
-    for (const added of ADDED_COLUMNS.filter((one) => !inCode(one))) addColumn(db, ...added);
+    for (const [table, column, definition, fill] of ADDED_COLUMNS) addColumn(db, table, column, definition, fill);
     numberAiCallsForGood(db);
-    for (const added of ADDED_COLUMNS.filter(inCode)) addColumn(db, ...added);
     db.exec(ADDED_INDEXES);
   } catch (err) {
     db.close();
@@ -223,51 +217,10 @@ export const ADDED_COLUMNS = [
   // given the same id does not take it over. A column added with REFERENCES
   // must default to NULL.
   ["grocery_extras", "entry_id", "INTEGER REFERENCES plan_entries(id) ON DELETE SET NULL"],
-  // Holds nothing: that it is there records that its function has run. That
-  // removes, once, the marks as ordered that typed meals have under a name for
-  // the whole week, from before they were ordered by the day.
-  ["grocery_ordered", "meal_marks_by_day", "INTEGER NOT NULL DEFAULT 1", removeWholeWeekMealMarks],
+  // 0 is a mark as ordered stored before typed meals were ordered by the day,
+  // and not looked at yet; 1 is one stored since, or looked at.
+  ["grocery_ordered", "meal_marks_by_day", "INTEGER NOT NULL DEFAULT 0"],
 ];
-
-// A mark for the whole week has the key `name|`, which a typed meal and a
-// recipe's ingredient of that name shared. It is a typed meal's when the
-// household plans a typed meal of that name in the mark's week and no recipe
-// planned there lists it; any other mark stays. The mark's week is the seven
-// days from its date, together with the week that now shows it if the day
-// weeks start on has changed.
-function removeWholeWeekMealMarks(db) {
-  const marks = db
-    .prepare(
-      `SELECT m.household_id, m.week_start, m.key, h.week_starts_on FROM grocery_ordered m
-       JOIN households h ON h.id = m.household_id WHERE m.key LIKE '%|'`,
-    )
-    .all();
-  if (marks.length === 0) return;
-  const typed = db.prepare("SELECT title FROM plan_entries WHERE household_id = ? AND date BETWEEN ? AND ? AND recipe_id IS NULL");
-  const listed = db.prepare(
-    `SELECT i.name, i.unit FROM plan_entries p
-     JOIN recipes r ON r.id = p.recipe_id
-     JOIN recipe_ingredients i ON i.recipe_id = r.id
-     WHERE p.household_id = ? AND p.date BETWEEN ? AND ?`,
-  );
-  const remove = db.prepare("DELETE FROM grocery_ordered WHERE household_id = ? AND week_start = ? AND key = ?");
-  // Each household's week is read once, however many marks it has.
-  const weeks = new Map();
-  for (const mark of marks) {
-    const id = `${mark.household_id} ${mark.week_start}`;
-    if (!weeks.has(id)) {
-      const shown = weekStartOf(addDays(mark.week_start, 3), mark.week_starts_on);
-      const [from, last] = [mark.week_start, shown].sort();
-      const range = [mark.household_id, from, addDays(last, 6)];
-      weeks.set(id, {
-        typed: new Set(typed.all(...range).map((meal) => groceryKey(meal.title, ""))),
-        listed: new Set(listed.all(...range).map((row) => groceryKey(row.name, row.unit))),
-      });
-    }
-    const week = weeks.get(id);
-    if (week.typed.has(mark.key) && !week.listed.has(mark.key)) remove.run(mark.household_id, mark.week_start, mark.key);
-  }
-}
 
 // Indexes on added columns, made after the columns are. An index on a column
 // from this list goes here, not in SCHEMA, which runs before the column exists.
@@ -288,10 +241,8 @@ export function addColumn(db, table, column, definition, fill) {
   transaction(db, () => {
     if (has()) return;
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-    // Fills the new column for the rows already there, or makes the change
-    // that goes with it, once.
-    if (typeof fill === "function") fill(db);
-    else if (fill) db.exec(fill);
+    // Fills the new column for the rows already there, once.
+    if (fill) db.exec(fill);
   });
 }
 

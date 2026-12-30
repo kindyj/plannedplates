@@ -124,6 +124,7 @@ const host = env.HOST ?? (live ? "0.0.0.0" : "127.0.0.1");
 const server = app.listen(port, host, () => console.log(`PlannedPlates is listening on http://${host}:${port}`));
 const stopTidying = app.startTidying();
 server.on("close", stopTidying);
+server.on("close", app.startRemovingOldMealMarks());
 
 // The host sets IDENTITY_ENDPOINT and IDENTITY_HEADER itself once the web app
 // has a managed identity.
