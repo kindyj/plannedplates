@@ -6,9 +6,10 @@ import { dirname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-// Runs the condition on a database change in docs/hosting.md ("Unattended
-// deploys"), as it is written there, in a repository made for the test and with
-// a stand-in for `curl`. Nothing here calls the site.
+// Runs commands of docs/hosting.md ("Unattended deploys") as they are written
+// there, in a repository made for the test: the condition on a database change,
+// with a stand-in for `curl`, and the checks after a failed deploy. The rules
+// there that are only text are read. Nothing here calls the site.
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // On Windows a plain "bash" can be the Linux subsystem's; Git's own is wanted.
@@ -20,6 +21,7 @@ const conditions = section.split("\n### Conditions\n")[1].split("\n### ")[0];
 const blocksOf = (text) => Array.from(text.matchAll(/^ *```(?:bash|sh)\n([\s\S]*?)^ *```$/gm), (block) => block[1]);
 const judges = (block) => block.includes("server/db.js");
 const [condition] = blocksOf(conditions).filter(judges);
+const failed = section.split("\n### After a failed deploy\n")[1];
 
 // The stand-in writes its arguments down and answers as -w would have it.
 const CURL = `#!/usr/bin/env bash
@@ -63,6 +65,8 @@ before(() => {
   commit("removed", () => rmSync(join(repo, "server", "db.js")));
   git("checkout", "--quiet", commits.same);
   commit("moved", () => renameSync(join(repo, "server", "db.js"), join(repo, "server", "schema.js")));
+  commit("after", () => writeFileSync(join(repo, "server", "other.js"), "after\n"));
+  git("checkout", "--quiet", commits.moved);
 });
 after(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -126,4 +130,97 @@ test("nothing is deployed when git cannot compare, or server/db.js is gone or mo
   assert.equal(database({ live: "0".repeat(40) }).said, "database: NO DEPLOY");
   assert.equal(database({ main: commits.removed }).said, "database: NO DEPLOY");
   assert.equal(database({ main: commits.moved }).said, "database: NO DEPLOY");
+});
+
+// Runs the one command after a failed deploy that prints `line`.
+function says(line, ids) {
+  const blocks = blocksOf(failed).filter((block) => block.includes(`echo ${line}\n`));
+  assert.equal(blocks.length, 1);
+  const env = { ...process.env, ...ids };
+  const done = spawnSync(bash, ["-c", blocks[0]], { cwd: repo, encoding: "utf8", env });
+  assert.equal(done.error, undefined);
+  return done.stdout.trim();
+}
+const short = (id) => id.slice(0, 7);
+const unknown = "0".repeat(40);
+
+test("a failed deploy is recovered when its commit or a later one is live", () => {
+  const recovered = (SENT, LIVE) => says("recovered", { SENT, LIVE });
+  assert.equal(recovered(commits.same, commits.same), "recovered");
+  assert.equal(recovered(commits.same, commits.changed), "recovered");
+  assert.equal(recovered(commits.changed, commits.same), "");
+  assert.equal(recovered(commits.changed, commits.moved), "");
+  assert.equal(recovered(unknown, commits.same), "");
+  assert.equal(recovered("", commits.same), "");
+});
+
+test("a retry is of the commit that failed", () => {
+  const same = (SENT, MAIN) => says('"same commit"', { SENT, MAIN });
+  assert.match(failed, /This must print `same commit`:$/m);
+  assert.equal(same(commits.same, commits.same), "same commit");
+  assert.equal(same(short(commits.same), commits.same), "same commit");
+  assert.equal(same(commits.same, commits.changed), "");
+  assert.equal(same(commits.changed, commits.same), "");
+  assert.equal(same(unknown, unknown), "");
+  assert.equal(same("", ""), "");
+});
+
+const fixed = (SENT, FIX, MAIN) => says('"fix is on main"', { SENT, FIX, MAIN });
+
+test("a fix is a later commit that holds the failed one and is on main", () => {
+  assert.match(failed, /This must print `fix is on main`:$/m);
+  assert.equal(fixed(commits.same, commits.changed, commits.removed), "fix is on main");
+  assert.equal(fixed(commits.same, commits.changed, commits.changed), "fix is on main");
+  assert.equal(fixed(commits.same, commits.same, commits.removed), "", "the failed commit itself");
+  assert.equal(fixed(commits.changed, commits.same, commits.removed), "", "an older commit");
+  assert.equal(fixed(commits.same, commits.moved, commits.removed), "", "a commit that is not on main");
+});
+
+test("the two commits are compared by their full ids", () => {
+  const sent = commits.moved; // the commit checked out
+  const main = commits.after;
+  assert.equal(fixed(short(sent), short(main), main), "fix is on main");
+  assert.equal(fixed(sent, short(sent), main), "");
+  assert.equal(fixed(sent, "HEAD", main), "");
+  assert.equal(fixed(short(sent), sent, main), "");
+  for (const fix of [sent, short(sent), "HEAD", main]) assert.equal(fixed(sent, fix, sent), "");
+  assert.equal(fixed(sent, unknown, main), "");
+  assert.equal(fixed(unknown, main, main), "");
+  assert.equal(fixed(sent, "", main), "");
+  // The other comparisons imply this one, so no case can show it on its own.
+  assert.match(failed, /&& \[ "\$main" != "\$sent" \] &&/);
+});
+
+for (const [what, ...sentences] of [
+  ["a failed deploy is checked for before every deploy", "**Before every deploy, check whether a failed one is still open.** Set `SENT` to the last `MAIN` written down (skip this if none ever was)."],
+  [
+    "there is one retry and no more",
+    "\n3. If the host did not answer, the manager may retry once, as below.\n",
+    "\n- **The one retry,** of the same commit.",
+    'Write "retried" beside the commit in the state file first; a commit marked so is not retried again.\n',
+  ],
+  [
+    "a retry is only for a host that did not answer",
+    "It is only for a host that did not answer. That means one of two things: the script's `az` command got no answer from it; or none of the reads in the ten minutes of step 5 under \"Sending it\" got an answer, and `last deploy` never printed `true 3`.",
+  ],
+  ["every condition is run again before a retry or a fix", "\nRun every condition again before either one. All of them apply, with one difference: for these two deploys only, "],
+  ["the manager never restarts the app, rolls back or changes a setting", "\nThe manager never restarts the app, rolls back or changes a setting. "],
+  ["the origin must refuse before any deploy", " `origin` must print `403` before any deploy, whatever else has failed.\n"],
+]) {
+  test(what, () => {
+    for (const sentence of sentences) assert.ok(failed.includes(sentence), `missing: ${sentence.trim()}`);
+  });
+}
+
+test("only a retry and a fix may be deployed while a failed deploy is open", () => {
+  const [, after] = failed.split("If it does not, only these two deploys may be made:\n");
+  assert.ok(after, "the sentence is missing");
+  assert.deepEqual(Array.from(after.split("\nRun every condition")[0].matchAll(/^- \*\*(.+?)\*\*/gm), (item) => item[1]), ["The one retry,", "The fix."]);
+});
+
+test("only a retry and a fix may follow a deploy that finished and failed", () => {
+  assert.match(conditions, /^\| `last deploy: true 4` \| The last deploy finished and succeeded\. \|$/m);
+  assert.ok(!section.replace(failed, "").includes("true 3"));
+  assert.ok(failed.includes("for these two deploys only, `last deploy` may print `true 3` (finished and failed) in place of `true 4`."));
+  assert.equal(failed.split("true 3").length - 1, 2);
 });
