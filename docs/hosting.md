@@ -272,6 +272,5 @@ The manager never restarts the app, rolls back or changes a setting. `origin` mu
 
 ## Not in place yet
 
-- Backups are built and not switched on: "Setting it up" has not been run, and no real copy has been restored (issue #2).
 - Whether a deploy removes files deleted from the repository off the host has not been checked.
 - Other known gaps are in the private register (see `CLAUDE.md`), not here.
