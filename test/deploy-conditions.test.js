@@ -1,23 +1,25 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-// Runs the `data` entry of the hold list in docs/hosting.md, as it is written
-// there, in a repository made for the test and with a stand-in for `curl`.
-// Nothing here calls the site.
+// Runs the condition on a database change in docs/hosting.md ("Unattended
+// deploys"), as it is written there, in a repository made for the test and with
+// a stand-in for `curl`. Nothing here calls the site.
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // On Windows a plain "bash" can be the Linux subsystem's; Git's own is wanted.
 const bash = process.platform === "win32" ? resolve(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "../../../bin/bash.exe") : "bash";
 
 const document = readFileSync(join(root, "docs", "hosting.md"), "utf8").replaceAll("\r\n", "\n");
-const list = document.split("\n### Hold list\n")[1].split("\n### ")[0].split("\n```bash\n")[1].split("\n```\n")[0];
-// Everything the list defines, without its loop over every entry.
-const definitions = list.split("\nheld=0\n")[0];
+const section = document.split("\n## Unattended deploys\n")[1].split("\n## ")[0];
+const conditions = section.split("\n### Conditions\n")[1].split("\n### ")[0];
+const blocksOf = (text) => Array.from(text.matchAll(/^ *```(?:bash|sh)\n([\s\S]*?)^ *```$/gm), (block) => block[1]);
+const judges = (block) => block.includes("server/db.js");
+const [condition] = blocksOf(conditions).filter(judges);
 
 // The stand-in writes its arguments down and answers as -w would have it.
 const CURL = `#!/usr/bin/env bash
@@ -33,15 +35,13 @@ exit "$EXIT"
 const SCRIPT = `set -u
 PATH="$(cd ../bin && pwd):$PATH"
 [ "$(command -v curl)" = "$(cd ../bin && pwd)/curl" ] || exit 99
-${definitions}
-if data; then echo "data: clear"; else echo "data: HOLD"; fi
-`;
+${condition}`;
 
 let dir;
 let repo;
 const commits = {};
 before(() => {
-  dir = mkdtempSync(join(tmpdir(), "plates-hold-"));
+  dir = mkdtempSync(join(tmpdir(), "plates-deploy-"));
   repo = join(dir, "repo");
   mkdirSync(join(dir, "bin"));
   mkdirSync(join(repo, "server"), { recursive: true });
@@ -61,10 +61,12 @@ before(() => {
   commit("same", () => writeFileSync(join(repo, "server", "other.js"), "other\n"));
   commit("changed", () => writeFileSync(join(repo, "server", "db.js"), "two\n"));
   commit("removed", () => rmSync(join(repo, "server", "db.js")));
+  git("checkout", "--quiet", commits.same);
+  commit("moved", () => renameSync(join(repo, "server", "db.js"), join(repo, "server", "schema.js")));
 });
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-function data({ live = commits.live, main = commits.changed, body = '{"recent":true}', code = "200", exit = "0" } = {}) {
+function database({ live = commits.live, main = commits.changed, body = '{"recent":true}', code = "200", exit = "0" } = {}) {
   const called = join(dir, "called.txt");
   rmSync(called, { force: true });
   const done = spawnSync(bash, ["-c", SCRIPT], {
@@ -77,24 +79,28 @@ function data({ live = commits.live, main = commits.changed, body = '{"recent":t
   return { said: done.stdout.trim(), asked: existsSync(called) ? readFileSync(called, "utf8").split("\n").slice(0, -1) : null };
 }
 
-test("the hold list runs the data entry", () => {
-  assert.match(list, /^for entry in [a-z ]*\bdata\b[a-z ]*; do$/m);
+test("no list of changes makes a deploy wait for the owner", () => {
+  assert.doesNotMatch(section, /^#+ .*hold list/im);
+  assert.doesNotMatch(section, /\bfor\s+\w+\s+in\b/);
+  assert.doesNotMatch(section, /waits for the owner/i);
 });
 
-test("the hold list runs every entry its table names", () => {
-  const section = document.split("\n### Hold list\n")[1].split("\n### ")[0];
-  const named = Array.from(section.matchAll(/^\| `([a-z]+)` \|/gm), (row) => row[1]);
-  const run = list.match(/^for entry in ([a-z ]+); do$/m)[1].split(" ");
-  assert.deepEqual(run.sort(), named.sort());
+test("one block judges a database change, and it is one of the conditions", () => {
+  assert.deepEqual(blocksOf(section).filter(judges), [condition]);
+  assert.match(conditions, /^It must print `database: may deploy`\./m);
 });
 
-test("an unchanged server/db.js is clear, and the site is not asked", () => {
-  assert.deepEqual(data({ main: commits.same, body: '{"recent":false}' }), { said: "data: clear", asked: null });
+test("the comparison of server/db.js does not follow renames", () => {
+  assert.match(condition, /\$\(git diff --name-only --no-renames --text --no-ext-diff --no-textconv "\$\{LIVE:\?\}" "\$MAIN" -- server\/db\.js\)/);
 });
 
-test("a changed server/db.js is clear when the site says there is a recent backup", () => {
-  const { said, asked } = data();
-  assert.equal(said, "data: clear");
+test("an unchanged server/db.js may deploy, and the site is not asked", () => {
+  assert.deepEqual(database({ main: commits.same, body: '{"recent":false}' }), { said: "database: may deploy", asked: null });
+});
+
+test("a changed server/db.js may deploy when the site says there is a recent backup", () => {
+  const { said, asked } = database();
+  assert.equal(said, "database: may deploy");
   assert.deepEqual(asked, ["-sS", "--max-time", "60", "-w", " %{http_code}", "https://plannedplates.com/api/backup"]);
 });
 
@@ -111,12 +117,13 @@ for (const [what, answer] of [
   ["there is no answer", { body: "", code: "000", exit: "28" }],
   ["curl fails after a true answer", { exit: "18" }],
 ]) {
-  test(`a changed server/db.js is held when ${what}`, () => {
-    assert.equal(data(answer).said, "data: HOLD");
+  test(`a changed server/db.js is not deployed when ${what}`, () => {
+    assert.equal(database(answer).said, "database: NO DEPLOY");
   });
 }
 
-test("the data entry holds when git cannot compare, or server/db.js is gone", () => {
-  assert.equal(data({ live: "0".repeat(40) }).said, "data: HOLD");
-  assert.equal(data({ main: commits.removed }).said, "data: HOLD");
+test("nothing is deployed when git cannot compare, or server/db.js is gone or moved", () => {
+  assert.equal(database({ live: "0".repeat(40) }).said, "database: NO DEPLOY");
+  assert.equal(database({ main: commits.removed }).said, "database: NO DEPLOY");
+  assert.equal(database({ main: commits.moved }).said, "database: NO DEPLOY");
 });
