@@ -261,15 +261,20 @@ for (const [what, ...sentences] of [
 }
 
 test("each condition accepts only what the table says", () => {
-  const rows = Array.from(conditions.matchAll(/^\| `(.+?) \| (.+) \|$/gm), (row) => [`\`${row[1]}`, row[2]]);
-  assert.deepEqual(
-    rows.map(([printed]) => printed),
-    ["`ci: completed success`", "`site: 200`", "`api: 401`", "`origin: 403`", "`last deploy: true 4`", "`setting changes: 0`", "`memory: ok`"],
-  );
-  const means = Object.fromEntries(rows);
-  assert.equal(means["`ci: completed success`"], "CI passed on the commit to be sent.");
-  assert.equal(means["`origin: 403`"], "Only Cloudflare reaches the app.");
-  holds(means["`setting changes: 0`"], "No setting was changed in the last 5 minutes.", "the command looks back 10.", "If Azure does not answer, the line is missing.");
+  const table = [
+    "| It must print | Which means |",
+    "| --- | --- |",
+    "| `ci: completed success` | CI passed on the commit to be sent. |",
+    "| `site: 200` | The site answers. |",
+    "| `api: 401` | The API answers, and refuses a visitor who is not signed in. |",
+    "| `origin: 403` | Only Cloudflare reaches the app. |",
+    "| `last deploy: true 4` | The last deploy finished and succeeded. |",
+    "| `setting changes: 0` | No setting was changed in the last 5 minutes. Azure lists a change a minute or two late, so the command looks back 10. If Azure does not answer, the line is missing. |",
+    "| `memory: ok` | The shared plan's newest five-minute average is below 85%. With no figure it prints nothing after `memory:`. |",
+  ];
+  // Up to the blank line that ends it, and no row of a table anywhere else here.
+  assert.deepEqual(conditions.slice(conditions.indexOf(table[0])).split("\n\n")[0].split("\n"), table);
+  assert.deepEqual(conditions.split("\n").filter((line) => /^\s*\|/.test(line)), table);
 });
 
 test("CI is read from the push run of the commit to be sent", () => {
@@ -285,7 +290,7 @@ test("the plan's memory must be below 85%", () => {
 
 test("a command that fails, or a live commit that cannot be read, means no deploy", () => {
   holds(section, "A command that fails or prints anything other than what is given here means no deploy.");
-  holds(section, "**When no commit can be read, nothing is deployed,**");
+  holds(section, "**When no commit can be read, nothing is deployed,** because there is nothing to compare `main` with.");
 });
 
 test("the live commit must be on main", () => {
