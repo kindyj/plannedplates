@@ -129,10 +129,10 @@ The lines add up to 468. Slices 1 to 10 are step 2 of the issue (slice 2, the sc
 - Statements and transactions wait in one queue for the connection. A statement sent from outside a transaction never runs inside it.
 - The SQLite implementation answers within the same turn of the event loop, and a transaction waits for nothing but its own statements. This is what lets a moved route and a route not moved yet share one connection (see "One writer at a time", fact 2).
 - One error for a refused unique value, naming the table and column, so no route reads a SQLite error number.
-- `asPerson(req, work)` (or another name): runs `work` in a transaction that first reads the session and its account again and gives `work` the household read there (fact 1).
+- `asPerson(req, work)` (or another name): runs `work` in a transaction that first reads the session and its account again and gives `work` the account row read there, and with it the household (fact 1). `rehome`, `moveOut` and `countAiCall` take the whole account row and use its `household_id`.
 - Each row read through the interface is parsed with a zod schema, and a row that does not fit is an error.
 
-**What its tests must show.** A transaction that throws leaves nothing behind. Two transactions started together run one after the other. A statement sent while a transaction is open waits for it. A synchronous route not moved yet, called while an async transaction is running, never runs in the middle of it. `asPerson` answers 401 when the session has gone, and uses the present household when it has changed. The whole present suite passes unchanged.
+**What its tests must show.** A transaction that throws leaves nothing behind. Two transactions started together run one after the other. A statement sent while a transaction is open waits for it. A synchronous route not moved yet, called while an async transaction is running, never runs in the middle of it. `asPerson` answers 401 when the session has gone, and gives `work` the account as it is now, so a changed household is the one used. The whole present suite passes unchanged.
 
 **Waits on.** The standard's database layer, in an "Adopt version X of the app standard" issue. Question 1 under "Not settled". Issue #140 first, so the work is checked on one Node version.
 
@@ -155,7 +155,7 @@ The lines add up to 468. Slices 1 to 10 are step 2 of the issue (slice 2, the sc
 
 **What its tests must show.** The two schemas match: same tables, columns, which may be null, defaults, checks, primary and unique keys, references with what happens on delete, and indexes with their conditions. The test fails when a column is added to one side only. Running the list twice changes nothing the second time. An id is never given again after its row is deleted.
 
-**Waits on.** The standard's database layer (runner and test database). Questions 1, 2 and 4. It does not need slice 1 and can be built beside it.
+**Waits on.** The standard's database layer (runner and test database). Questions 1, 2 and 4. Issue #46 (pull request #61) merged first; if it merges later, this slice's test and entry 1 take it in. It does not need slice 1 and can be built beside it.
 
 **Makes untrue.** `CLAUDE.md`: "A column added to a table that already exists goes in `ADDED_COLUMNS`" is no longer the whole rule until slice 16 (see question 4); the "Layout" sentence "`server/db.js` is the schema".
 
@@ -176,10 +176,11 @@ The lines add up to 468. Slices 1 to 10 are step 2 of the issue (slice 2, the sc
 - `forgetOldInvitations()` runs once inside `createApp`, which cannot wait. It moves to a start-up step that is awaited before the server listens.
 - `startTidying` awaits the tidy inside its `try`. A `try` around a promise nobody awaits catches nothing, and the failure would end the process.
 - `datetime('now')` in `POST /invitations/accept` becomes a value the app passes in, in the same text form.
+- `POST /invitations/accept` and `POST /household/leave` read the account again after their write and take it as given. That read stays in the write's transaction, or a missing row is handled.
 
 **What its tests must show.** The sharing and account-deletion tests, with their direct statements moved to the interface. A tidy whose database call is refused is logged and goes no further. Two people accepting the last place at once: one joins, one is refused. Each statement also runs on the PostgreSQL schema.
 
-**Waits on.** Slices 1 and 2.
+**Waits on.** Slices 1 and 2. Question 7.
 
 **Makes untrue.** None expected. `dissolveIfEmpty` and `rehome` keep their names and stay in `server/app.js`.
 
@@ -198,13 +199,15 @@ The lines add up to 468. Slices 1 to 10 are step 2 of the issue (slice 2, the sc
 
 - The functions and routes above use the async interface. Every caller of `publicUser` awaits it, those of slice 3 included: a promise put in an answer is sent as `{}`.
 - Redeeming a link and what it does (confirm the address; set the password and end the sessions) become one transaction.
+- An expired link is deleted today and then refused. A refusal thrown inside the transaction would undo the deletion. Whether the link is still deleted is question 12.
+- `POST /auth/signin` reads the account again after making the session and takes it as given. That read stays in one transaction with the session, or a missing row is handled.
 - Replacing an emailed link (delete the old, insert the new) becomes one transaction.
 - The refused second sign-up is read from the interface's unique error, not from `errcode` 2067.
 - `datetime('now')` in `/auth/verify` and `/auth/reset` becomes a value the app passes in, in the same text form.
 
 **What its tests must show.** The sign-in, session, verify and reset tests, with their direct statements moved. Two sign-ups for one address at once answer 201 and 409. One link used twice at once works once. A reset that fails part way leaves the link usable and the password as it was. Each statement also runs on the PostgreSQL schema.
 
-**Waits on.** Slice 3.
+**Waits on.** Slice 3. Question 12.
 
 **Makes untrue.** None expected.
 
@@ -222,7 +225,7 @@ The lines add up to 468. Slices 1 to 10 are step 2 of the issue (slice 2, the sc
 **What changes.**
 
 - The functions and routes above use the async interface. `recordUsage` awaits its write inside its `try`, and every caller awaits it.
-- `savedUsing` orders the rows of one recipe by their position, which SQLite does today without being asked.
+- `savedUsing` needs no order among one recipe's ingredients: `recipesUsing` only counts them.
 - The tests that refuse a usage write with a SQLite trigger refuse it through a stand-in for the interface instead, so they run on either database and check the same thing.
 
 **What its tests must show.** The suggestion, daily-cap and token-use tests, with their direct statements moved. Calls started together count one by one and stop at the cap. A failure to record token use still returns the answer. Each statement also runs on the PostgreSQL schema.
@@ -248,7 +251,7 @@ The lines add up to 468. Slices 1 to 10 are step 2 of the issue (slice 2, the sc
 - A replacement for `NEAR_WEEK` whose two dates are worked out in JavaScript with `addDays` and passed in. The SQL then has no date function. Slices 7, 8 and 9 change their own uses; the old constant goes with the last.
 - `INSERT OR IGNORE` into `grocery_ordered` becomes `ON CONFLICT DO NOTHING`.
 - `boughtBy` has a default argument that calls `itemNames`; it must be awaited.
-- `placedKeys` names its order. `unlistedMarks` spells a row as the first mark read, and today that is the key's order.
+- `placedKeys` names its order. `unlistedMarks` spells a row as the first mark read. Today the marks come in the order of the primary key: `week_start`, then `key`. PostgreSQL refuses `SELECT DISTINCT key ... ORDER BY week_start`, so keeping that order needs a grouped form: `GROUP BY key ORDER BY min(week_start), key`.
 
 **What its tests must show.** The orders, prices and marks tests, with their direct statements moved. Two requests that mark items at once never pass the week's limit. A price a person sets while an estimate is awaited is kept. Each statement also runs on the PostgreSQL schema.
 
@@ -330,7 +333,7 @@ The lines add up to 468. Slices 1 to 10 are step 2 of the issue (slice 2, the sc
 
 **Size S.** The recipe helpers are called by the plan and by suggestions, so they move last. After this no route holds a SQLite call.
 
-**Covers.** `server/app.js`: `ingredientsOf`, `ownRecipe`, `recipeJson`, `writeRecipe`; `GET` and `POST /recipes`, `GET`, `PUT` and `DELETE /recipes/:id`; the import of `transaction`. `server/ingredients.js`: `recipesThatFit`, whose list of recipes is read one at a time from the database.
+**Covers.** `server/app.js`: `ingredientsOf`, `ownRecipe`, `recipeJson`, `writeRecipe`; `GET` and `POST /recipes`, `GET`, `PUT` and `DELETE /recipes/:id`; the import of `transaction`. `server/ingredients.js`: `recipesThatFit`, whose list of recipes is read one at a time from the database. `test/api.test.js`: the direct tests of `recipesThatFit` (1241 to 1245).
 
 **Inventory lines (12).**
 
@@ -339,12 +342,12 @@ The lines add up to 468. Slices 1 to 10 are step 2 of the issue (slice 2, the sc
 **What changes.**
 
 - The functions and routes above use the async interface, and their callers in slices 5 and 9 await them.
-- `ranked()` in `savedUsing` becomes an async generator, and `recipesThatFit` takes one. It still reads no recipe once enough fit.
+- `ranked()` in `savedUsing` becomes an async generator, and `recipesThatFit` takes one. It still reads no recipe once enough fit. Its direct tests call it synchronously today: they await it and check what they check now.
 - Checking that a recipe is the household's and changing or deleting it become one transaction.
-- The recipe list is ordered without `COLLATE NOCASE`.
+- The recipe list is ordered without `COLLATE NOCASE`, and names the order of recipes with equal titles (see "Order that SQLite gives without being asked").
 - `createApp` uses the connection it is given for nothing but the interface it wraps around it.
 
-**What its tests must show.** The recipe tests and the household-separation test. The order of recipes is the same for titles in mixed case and with accents. A search shows no `.prepare(`, `.exec(` on a database or synchronous `transaction(` in `server/app.js`. Each statement also runs on the PostgreSQL schema.
+**What its tests must show.** The recipe tests and the household-separation test. The order of recipes is the same for titles in mixed case, with accents and for equal titles. A search shows no `.prepare(`, `.exec(` on a database or synchronous `transaction(` in `server/app.js`. Each statement also runs on the PostgreSQL schema.
 
 **Waits on.** Slice 9.
 
@@ -531,10 +534,12 @@ SELECT title, role FROM (
 
 ### Order that SQLite gives without being asked
 
-A statement with no `ORDER BY` comes back in the order of the index SQLite read. PostgreSQL promises none. Two places depend on it:
+A statement with no `ORDER BY` comes back in the order of the index SQLite read. PostgreSQL promises none, and none for rows that an `ORDER BY` leaves tied. Two places to keep:
 
-- `placedKeys` (`app.js` 1464, slice 6): `unlistedMarks` spells a row as the first mark read.
-- `savedUsing` (`app.js` 1287, slice 5): the ingredients of one recipe come in the order they were stored. Order by `r.id DESC, i.position`.
+- `placedKeys` (`app.js` 1464, slice 6): the marks come by `week_start`, then `key`, and `unlistedMarks` spells a row as the first mark read.
+- `GET /recipes` (`app.js` 499, slice 10): recipes with the same favorite mark and equal titles (ignoring the case of A to Z) come by `id`, lowest first, as tried on 2026-12-30 with made-up rows.
+
+`savedUsing` (`app.js` 1287, slice 5) has no `ORDER BY` for the ingredients of one recipe and needs none: `recipesUsing` only counts them.
 
 `NULL` sorts first in SQLite and last in PostgreSQL. No statement in `server/` orders by a column that can be null.
 
@@ -587,7 +592,7 @@ SQLite runs one statement at a time on the server's one thread, and a route's da
 
 ### Facts that hold for the whole app
 
-1. **The session read and the route's work are one stretch.** For a route past sign-in with no wait of its own, the person still has that session, and is still in `req.household`, when the route writes. Keep it with `asPerson` (slice 1): the transaction reads the session and the account again first and uses the household it finds. The outcome is then one that is possible today, as if the request had come a moment later. The rule in `CLAUDE.md` asks for this: a row read before an `await` is checked again in the write that follows it.
+1. **The session read and the route's work are one stretch.** For a route past sign-in with no wait of its own, the person still has that session, and is still in `req.household`, when the route writes. Keep it with `asPerson` (slice 1): the transaction reads the session and the account again first and uses the account it finds, and so its household. The outcome is then one that is possible today, as if the request had come a moment later. The rule in `CLAUDE.md` asks for this: a row read before an `await` is checked again in the write that follows it.
 2. **Until slice 10, moved and unmoved code share one SQLite connection.** An unmoved route must never run in the middle of a moved one's transaction. The SQLite implementation keeps this by answering within the same turn of the event loop. This was tried on 2026-12-30 on Node 22 with a scratch server: 2,000 requests, 1,000 of them running 300 awaited statements each. No request's handler began while another's run of statements was open. Slice 1 turns it into a test.
 3. **A statement outside a transaction does not take the advisory lock on PostgreSQL,** so it does not wait for a transaction. Every write that changes what a transaction reads therefore goes in a transaction itself. The single writes are listed below.
 4. **The file backup needs each transaction to be over within one turn of the event loop** (`startBackup` in `server/backup.js`). Fact 2 keeps this true on SQLite.
@@ -634,6 +639,9 @@ Each becomes one transaction that holds the read and the write, unless the row s
 | `POST /auth/reset` (354) | The link, deleted as it is read | The password and the sessions, in the transaction at 359 | 4 |
 | `POST /auth/resend-verification` (398) | The address is not confirmed | A new link | 4 |
 | `POST /auth/signup` (308), after its transaction | The account just made | The link in its first email | 4 |
+| `POST /auth/signin` (326), after its session is made | The account, read again | The answer, which takes the row as given | 4 |
+| `POST /invitations/accept` (1216), after its transaction | The account, read again | The answer, which takes the row as given | 3 |
+| `POST /household/leave` (1224), after its transaction | The account, read again | The answer, which takes the row as given | 3 |
 | `PUT /household` (408) | (none) | The settings, then the answer read back | 4 |
 | `PUT /recipes/:id` (514) | The recipe is the household's | Updated by its id alone | 10 |
 | `DELETE /recipes/:id` (526) | The recipe is the household's | Deleted by its id alone | 10 |
@@ -646,6 +654,8 @@ Each becomes one transaction that holds the read and the write, unless the row s
 | `POST .../staples` (996) | (none) | The staple is read back, and must be found | 8 |
 | `POST /weeks/:start/suggest/dinners` (1376) | Which dinners are open | A call is counted only if one is | 5 |
 | `POST .../orders/estimate` (1672) | Which items have no price or kind | A call is counted only if there is one | 6 |
+
+For the three that read the account again (`signin`, `accept` and `leave`), slices 3 and 4 keep that read in the transaction with the write, or handle a missing row.
 
 For the last two the count itself is one transaction (`countAiCall`). The read before it decides only whether to ask. A dinner planned a moment later is the same case as one planned while the answer is awaited, which happens today.
 
@@ -661,7 +671,9 @@ Each is one statement and right by itself. On PostgreSQL each goes in a transact
 
 ### Answers put together from several reads
 
-These routes write nothing, and today all their reads see one state: `GET /weeks/:start/orders` (up to 12 statements), `GET /weeks/:start/grocery`, `GET /recipes/:id`, `POST /invitations/show`, `GET /me`, and `GET /household` after its clean-up. `POST /weeks/:start/suggest` also reads several times before it asks. On PostgreSQL each statement outside a transaction sees the state at its own start. `GET /household` takes the first member as given (`members[0].id`), and `POST /invitations/show` takes the sender as given, so both must keep reading one state. For the others, see question 7.
+These routes write nothing, and today all their reads see one state: `GET /weeks/:start/orders` (up to 12 statements), `GET /weeks/:start/grocery`, `GET /recipes/:id`, `POST /invitations/show`, `GET /me`, and `GET /household` after its clean-up. On PostgreSQL each statement outside a transaction sees the state at its own start. `GET /household` takes the first member as given (`members[0].id`), `POST /invitations/show` takes the sender as given, and `GET /weeks/:start/orders` (1565, slice 6) takes the household's row as given, so all three must keep reading one state. For the others, see question 7.
+
+`POST /weeks/:start/suggest` also reads several times before it asks, but it does write: its call is counted first. `savedUsing` then lists the saved recipes and reads each one again through `ownRecipe`, which answers 404 if the recipe has gone. Today nothing runs between the count and these reads. Slices 5 and 10 keep a recipe that goes in between from failing a call that has been counted.
 
 ## Which comes first: this move or issue #152
 
@@ -713,8 +725,9 @@ These are open in the issue and in the decisions. No option is chosen here.
 9. Where does the copy run: on the host beside the live file, or elsewhere on a copy of it? How is the site kept from writing meanwhile, and how long may it be closed?
 10. What does "held" mean, in days or in checks? If the site is pointed back at SQLite, what becomes of what people did on PostgreSQL? What becomes of the old file on the host, and of any copies of it in storage, once the switch has held?
 11. What does `npm start` use on a developer's machine once SQLite is gone? The decision speaks of tests only.
+12. An expired emailed link is deleted today and then refused. Slice 4 redeems a link inside a transaction, where a thrown refusal undoes the deletion. Does the slice refuse after the transaction has committed, so that the link is still deleted, or does an expired link stay stored?
 
-Slice 1 waits for 1. Slice 2 waits for 1, 2 and 4. Slice 12 waits for 5, slice 13 for 8, slice 14 for 2, 6, 9 and 10, slice 15 for 5, 8, 9 and 10, and slice 16 for 10 and 11. Question 6 is also due by slice 11, and question 7 by slice 3. Question 3 is for #152 and holds up no slice here.
+Slice 1 waits for 1. Slice 2 waits for 1, 2 and 4. Slice 4 waits for 12. Slice 12 waits for 5, slice 13 for 8, slice 14 for 2, 6, 9 and 10, slice 15 for 5, 8, 9 and 10, and slice 16 for 10 and 11. Question 6 is also due by slice 11, and question 7 by slice 3. Question 3 is for #152 and holds up no slice here.
 
 ## Issues to file
 
