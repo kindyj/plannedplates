@@ -375,11 +375,12 @@ export function rowsToBuy(rows, have, haveAt = []) {
 
 // Combines the ingredients of every planned recipe into one list. Lines with
 // the same name and unit are added together; a line with no quantity keeps the
-// item on the list without a number.
+// item on the list without a number. A row may carry its `key`, as `groceryKey`
+// writes it, when the caller has worked it out already.
 export function buildGroceryList(rows) {
   const items = new Map();
   for (const row of rows) {
-    const key = groceryKey(row.name, row.unit);
+    const key = row.key ?? groceryKey(row.name, row.unit);
     let item = items.get(key);
     if (!item) {
       // Rows arrive in date order, so the first row's date is the first day the item is needed.

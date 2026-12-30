@@ -6,7 +6,7 @@ import { z } from "zod";
 import { bearerToken, hashPassword, hashToken, newToken, SESSION_DAYS, verifyPassword } from "./auth.js";
 import { addDays, daysBetween, isDate, weekDates, weekdayName, weekStartOf } from "./dates.js";
 import { transaction } from "./db.js";
-import { buildGroceryList, displayLabel, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, rowsToBuy, SECTIONS } from "./ingredients.js";
+import { buildGroceryList, displayLabel, groceryKey, guessSection, ingredientLabel, parseIngredients, recipesThatFit, recipesUsing, rowsToBuy, SECTIONS } from "./ingredients.js";
 import { buildOrders, factKey, mergeLines } from "./batches.js";
 import { AiError, SLOTS } from "./suggest.js";
 import { addressKey, createThrottle } from "./throttle.js";
@@ -813,6 +813,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
         name: meal.title,
         section: guessSection(meal.title),
         recipe_title: `${weekdayName(meal.date)} ${meal.slot}`,
+        typed: true,
       }));
     return [...rows, ...typed].sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : 0));
   }
@@ -1038,7 +1039,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
             .prepare("INSERT INTO grocery_extras (household_id, week_start, name, checked) VALUES (?, ?, ?, ?) RETURNING id")
             .get(req.household, start, staple.name, week.checked);
           if (week.ordered === 1) {
-            db.prepare("INSERT OR IGNORE INTO grocery_ordered (household_id, week_start, key) VALUES (?, ?, ?)").run(req.household, start, `extra:${extra.id}`);
+            db.prepare("INSERT OR IGNORE INTO grocery_ordered (household_id, week_start, key, meal_marks_by_day) VALUES (?, ?, ?, 1)").run(req.household, start, `extra:${extra.id}`);
           }
         }
       }
@@ -1085,6 +1086,85 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
         tidy();
       } catch (err) {
         console.error("tidy failed:", err.message);
+      }
+    }, every);
+    timer.unref?.();
+    return () => stopRepeating(timer);
+  };
+
+  // A mark as ordered for the whole week has the key `name|`, which a typed meal
+  // and a recipe's ingredient of that name shared before typed meals were ordered
+  // by the day. Of the marks stored before then (meal_marks_by_day is 0), one is
+  // a typed meal's when the household plans a typed meal of that name in the
+  // mark's week and no recipe planned there lists it; it is removed, and any
+  // other mark stays. The mark's week is the seven days from its date, together
+  // with the week that now shows it if the day weeks start on has changed.
+  //
+  // Each call looks at one household's marks of one week, and returns false when
+  // none is left. It goes on from the week it looked at last, so successive calls
+  // read the table once, and a week that fails is not picked again until the
+  // next start.
+  let lookedAt = [0, ""];
+  function removeOldMealMarks() {
+    return transaction(db, () => {
+      const next = db
+        .prepare(
+          `SELECT household_id, week_start FROM grocery_ordered
+           WHERE (household_id, week_start) > (?, ?) AND meal_marks_by_day = 0
+           ORDER BY household_id, week_start LIMIT 1`,
+        )
+        .get(...lookedAt);
+      if (!next) return false;
+      const { household_id: household, week_start: start } = next;
+      lookedAt = [household, start];
+      const marks = db
+        .prepare(
+          `SELECT m.key, h.week_starts_on FROM grocery_ordered m JOIN households h ON h.id = m.household_id
+           WHERE m.household_id = ? AND m.week_start = ? AND m.meal_marks_by_day = 0 AND m.key LIKE '%|'`,
+        )
+        .all(household, start);
+      if (marks.length > 0) {
+        const shown = weekStartOf(addDays(start, 3), marks[0].week_starts_on);
+        const [from, last] = [start, shown].sort();
+        const range = [household, from, addDays(last, 6)];
+        const typed = new Set(
+          db
+            .prepare("SELECT title FROM plan_entries WHERE household_id = ? AND date BETWEEN ? AND ? AND recipe_id IS NULL")
+            .all(...range)
+            .map((meal) => groceryKey(meal.title, "")),
+        );
+        const listed = new Set(
+          db
+            .prepare(
+              `SELECT i.name, i.unit FROM plan_entries p
+               JOIN recipes r ON r.id = p.recipe_id
+               JOIN recipe_ingredients i ON i.recipe_id = r.id
+               WHERE p.household_id = ? AND p.date BETWEEN ? AND ?`,
+            )
+            .all(...range)
+            .map((row) => groceryKey(row.name, row.unit)),
+        );
+        const remove = db.prepare("DELETE FROM grocery_ordered WHERE household_id = ? AND week_start = ? AND key = ?");
+        for (const { key } of marks) {
+          if (typed.has(key) && !listed.has(key)) remove.run(household, start, key);
+        }
+      }
+      db.prepare("UPDATE grocery_ordered SET meal_marks_by_day = 1 WHERE household_id = ? AND week_start = ? AND meal_marks_by_day = 0").run(household, start);
+      return true;
+    });
+  }
+  // Reachable so that a test can take it one week at a time.
+  app.removeOldMealMarks = removeOldMealMarks;
+
+  // Takes those weeks one at a time on a timer, and stops the timer when none is
+  // left. Returns a function that stops it sooner. The timer does not keep the
+  // process alive.
+  app.startRemovingOldMealMarks = (every = 250, repeat = setInterval, stopRepeating = clearInterval) => {
+    const timer = repeat(() => {
+      try {
+        if (!removeOldMealMarks()) stopRepeating(timer);
+      } catch (err) {
+        console.error("removing old meal marks failed:", err.message);
       }
     }, every);
     timer.unref?.();
@@ -1394,20 +1474,32 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
   // The week's list as lines to order: what is not ticked off as got, each
   // with the price and kind the household has for it.
   //
-  // Food that does not keep (FRESH) is a line for each day it is needed, so it
-  // can be ordered close to that day; everything else is bought once for the
-  // week, on the first day it is needed. `placed` holds the keys already put
-  // in an order. With `ticked`, the lines ticked off as got are kept too, each
-  // with `checked`.
+  // Food that does not keep (FRESH), and a meal typed without a recipe, is a
+  // line for each day it is needed, so it can be ordered close to that day;
+  // everything else is bought once for the week, on the first day it is needed.
+  // `placed` holds the keys already put in an order. With `ticked`, the lines
+  // ticked off as got are kept too, each with `checked`.
+  //
+  // A typed meal is a need of its own: a mark on a recipe's line bought once for
+  // the week does not hold it, and its mark holds no such line. An added item
+  // has no day and is taken as bought for the week, so one in an order holds the
+  // typed meals of its name. A typed meal's line is keyed `meal:`, so that a
+  // mark says it was one, unless it is fresh food a recipe shares that day.
   function orderLines(household, start, placed = new Set(), { ticked = false } = {}) {
     const rows = weekRows(household, start);
+    // Each row's key is worked out here, once, for every list built from it below.
+    for (const row of rows) row.key = groceryKey(row.name, row.unit);
     const list = weekList(household, start, rows);
     const checked = new Set(list.items.filter((item) => item.checked).map((item) => item.key));
     const fresh = rows.filter((row) => FRESH.includes(row.section));
-    const perDay = weekDates(start).flatMap((day) =>
-      buildGroceryList(fresh.filter((row) => row.date === day)).map((item) => ({ ...item, checked: checked.has(item.key) })),
-    );
-    const perWeek = buildGroceryList(rows.filter((row) => !FRESH.includes(row.section))).map((item) => ({ ...item, checked: checked.has(item.key) }));
+    const meals = rows.filter((row) => row.typed && !FRESH.includes(row.section));
+    const byDay = (some) =>
+      weekDates(start).flatMap((day) =>
+        buildGroceryList(some.filter((row) => row.date === day)).map((item) => ({ ...item, checked: checked.has(item.key) })),
+      );
+    const perWeek = buildGroceryList(rows.filter((row) => !row.typed && !FRESH.includes(row.section))).map((item) => ({ ...item, checked: checked.has(item.key) }));
+    // The fresh lines a recipe has a part in, by name, unit and day. The rest are typed meals' alone.
+    const fromRecipes = new Set(fresh.filter((row) => !row.typed).map((row) => `${row.key}@${row.date}`));
     const facts = new Map(
       db.prepare("SELECT name, price, price_by, kind, kind_by FROM item_facts WHERE household_id = ?").all(household).map((f) => [f.name, f]),
     );
@@ -1451,7 +1543,15 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       firstDay.set(item.fact, known === undefined ? item.day : known == null || item.day == null ? null : known < item.day ? known : item.day);
     }
     return [
-      ...perDay.map((item) => ({ ...line(`${item.key}@${item.day}`, item.key, item, item.day), fresh: true })),
+      ...byDay(fresh).map((item) => {
+        const dayKey = `${item.key}@${item.day}`;
+        const typedOnly = !fromRecipes.has(dayKey);
+        // A mark already on either key stays the line's.
+        const key = placed.has(`meal:${dayKey}`) || (typedOnly && !placed.has(dayKey)) ? `meal:${dayKey}` : dayKey;
+        return { ...line(key, item.key, item, item.day), fresh: true, ...(typedOnly && { heldBy: ["extra"] }) };
+      }),
+      // A staple in an order holds these too: it is bought as an added item is.
+      ...byDay(meals).map((item) => ({ ...line(`meal:${item.key}@${item.day}`, `meal:${item.key}`, item, item.day), heldBy: ["extra", "staple"] })),
       ...once.map((item) => (waiting(item) ? { ...item, day: firstDay.get(item.fact) } : item)),
     ].filter((item) => ticked || !item.checked);
   }
@@ -1470,24 +1570,37 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     ]);
   }
 
+  // The name a mark's key holds, for a line's key; null for an added item's or a staple's.
+  const nameInKey = (key) => {
+    const cut = key.indexOf("|");
+    return cut >= 0 ? key.slice(0, cut).replace(/^meal:/, "").slice(0, 120) : null;
+  };
+
   // What the week's marks as ordered hold: each name, with the days it is held
-  // for as fresh food. It is read from the marks, not the lines, so ticking a
+  // for as fresh food, and "extra" or "staple" where an added item or a staple
+  // holds it. Typed meals' `meal:` marks are apart, in `byMeals`: they hold
+  // fresh food for their day and nothing bought once for the week. It is read
+  // from the marks, not the lines, so ticking a
   // line off as got or marking its meal as had afterwards changes nothing, and
   // an added item hidden from the list (see SHOWN) still holds its name. A
   // line's key is its name as `groceryKey` writes it, `|` and its unit, then
-  // `@` and the day for fresh food; an added item's key is `extra:` and its
-  // id, and a staple's `staple:` and its id.
+  // `@` and the day for fresh food, all after `meal:` for a typed meal (see
+  // orderLines); an added item's key is `extra:` and its id, and a staple's
+  // `staple:` and its id.
   function boughtBy(household, start, placed, named = itemNames(household, start)) {
     const bought = new Map();
+    const byMeals = new Map();
     for (const key of placed) {
-      const cut = key.indexOf("|");
-      const name = named.has(key) ? factKey(named.get(key)) : cut >= 0 ? key.slice(0, cut).slice(0, 120) : null;
+      const into = key.startsWith("meal:") ? byMeals : bought;
+      const name = named.has(key) ? factKey(named.get(key)) : nameInKey(key);
       if (name == null) continue;
-      if (!bought.has(name)) bought.set(name, new Set());
+      if (!into.has(name)) into.set(name, new Set());
       const day = /@(\d{4}-\d{2}-\d{2})$/.exec(key);
-      if (day) bought.get(name).add(day[1]);
+      if (day) into.get(name).add(day[1]);
+      const by = /^(extra|staple):/.exec(key);
+      if (by) into.get(name).add(by[1]);
     }
-    return bought;
+    return { bought, byMeals };
   }
 
   // The names of the week's added items and of the household's staples, by
@@ -1517,8 +1630,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     const rows = new Map();
     for (const key of placed) {
       if (listed.has(key)) continue;
-      const cut = key.indexOf("|");
-      const name = named.has(key) ? named.get(key) : cut >= 0 ? key.slice(0, cut).slice(0, 120) : null;
+      const name = named.has(key) ? named.get(key) : nameInKey(key);
       if (name == null) continue;
       const fact = factKey(name);
       const known = rows.get(fact);
@@ -1566,7 +1678,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
     const orders = buildOrders({
       days: weekDates(start),
       items: lines.filter((item) => !placed.has(item.key)),
-      bought: boughtBy(req.household, start, placed, named),
+      ...boughtBy(req.household, start, placed, named),
       minimum,
       target: minimum + LIMITS.orderMargin,
     });
@@ -1609,7 +1721,7 @@ export function createApp({ db, mailer, suggest, price, publicUrl, webDir, corsO
       }
       // Only what is on the week's list can be marked.
       const onList = new Set(orderLines(req.household, start).map((item) => item.key));
-      const add = db.prepare("INSERT OR IGNORE INTO grocery_ordered (household_id, week_start, key) VALUES (?, ?, ?)");
+      const add = db.prepare("INSERT OR IGNORE INTO grocery_ordered (household_id, week_start, key, meal_marks_by_day) VALUES (?, ?, ?, 1)");
       for (const key of body.keys.filter((key) => onList.has(key))) {
         const staple = stapleOf(key);
         if (staple) setStapleWeek(staple.id, start, "ordered", true);

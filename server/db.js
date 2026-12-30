@@ -217,6 +217,9 @@ export const ADDED_COLUMNS = [
   // given the same id does not take it over. A column added with REFERENCES
   // must default to NULL.
   ["grocery_extras", "entry_id", "INTEGER REFERENCES plan_entries(id) ON DELETE SET NULL"],
+  // 0 is a mark as ordered stored before typed meals were ordered by the day,
+  // and not looked at yet; 1 is one stored since, or looked at.
+  ["grocery_ordered", "meal_marks_by_day", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 // Indexes on added columns, made after the columns are. An index on a column

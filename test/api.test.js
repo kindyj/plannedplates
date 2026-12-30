@@ -2510,6 +2510,469 @@ test("fresh food for a later day is bought again in that day's order", async () 
   assert.deepEqual(await orders("2026-12-14"), [[["2026-12-18"], 40, false]]);
 });
 
+test("a typed meal planned again after the same meal was ordered is listed in an order of its own", async () => {
+  const { token } = await signUp();
+  const week = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const orders = async () => (await week()).orders.map((o) => [o.days, o.items.map((i) => i.label), o.total, o.short]);
+  await call("PUT", "/items/fact", { token, body: { name: "frozen pizza", price: 40, kind: "food" } });
+  const plan = (date, body) => call("POST", "/plan", { token, body: { date, slot: "dinner", ...body } });
+
+  // A typed meal is bought as it is named for its own day, even when it keeps.
+  await plan("2026-12-07", { title: "Frozen pizza" });
+  await plan("2026-12-11", { title: "Frozen pizza" });
+  assert.deepEqual(await orders(), [
+    [["2026-12-07"], ["Frozen pizza"], 40, false],
+    [["2026-12-11"], ["Frozen pizza"], 40, false],
+  ]);
+
+  // Placing the first leaves the second to order, counted in full.
+  const first = (await week()).orders[0];
+  await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: first.items.flatMap((i) => i.keys), placed: true } });
+  assert.deepEqual(await orders(), [[["2026-12-11"], ["Frozen pizza"], 40, false]]);
+
+  // The same for a recipe's fresh ingredient of the same name and unit planned again on a later day.
+  await call("PUT", "/items/fact", { token, body: { name: "salmon", price: 40, kind: "food" } });
+  const recipe = (await call("POST", "/recipes", { token, body: { title: "Salmon", ingredients_text: "1 lb salmon" } })).body.recipe;
+  for (const date of ["2026-12-08", "2026-12-09"]) await plan(date, { recipe_id: recipe.id, title: "Salmon" });
+  assert.deepEqual((await orders()).map((o) => o[0]), [["2026-12-08"], ["2026-12-09"], ["2026-12-11"]]);
+  const salmon = (await week()).orders[0];
+  await call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: salmon.items.flatMap((i) => i.keys), placed: true } });
+  assert.deepEqual(await orders(), [
+    [["2026-12-09"], ["1 lb salmon"], 40, false],
+    [["2026-12-11"], ["Frozen pizza"], 40, false],
+  ]);
+});
+
+// A week of one household, with a price of $40 for each name, and what its orders screen shows.
+async function weekOfTypedMeals(...names) {
+  // Past the window in which earlier sign-ups are counted.
+  clock += 16 * 60_000;
+  const { token } = await signUp();
+  for (const name of names) await call("PUT", "/items/fact", { token, body: { name, price: 40, kind: "food" } });
+  const week = async () => (await call("GET", "/weeks/2026-12-07/orders", { token })).body;
+  const orders = async () => (await week()).orders.map((o) => [o.days, o.items.map((i) => [i.label, i.covered]), o.total]);
+  const typed = async (date, title) => (await call("POST", "/plan", { token, body: { date, slot: "dinner", title } })).body.entry;
+  const cooked = async (date, ingredients_text) => {
+    const recipe = (await call("POST", "/recipes", { token, body: { title: "Supper", ingredients_text } })).body.recipe;
+    await call("POST", "/plan", { token, body: { date, slot: "lunch", recipe_id: recipe.id } });
+  };
+  const added = async (name) => (await call("POST", "/weeks/2026-12-07/grocery/extras", { token, body: { name } })).body.extra;
+  const place = async (items, placed = true) =>
+    call("PUT", "/weeks/2026-12-07/orders/placed", { token, body: { keys: items.flatMap((i) => i.keys), placed } });
+  const placeFirst = async () => place((await week()).orders[0].items);
+  return { token, week, orders, typed, cooked, added, place, placeFirst };
+}
+
+test("a typed meal and a recipe's ingredient of the same name that keeps are two needs", async () => {
+  const { week, orders, typed, cooked, placeFirst } = await weekOfTypedMeals("frozen pizza");
+  await typed("2026-12-07", "Frozen pizza");
+  await cooked("2026-12-11", "1 frozen pizza");
+  await placeFirst();
+  assert.deepEqual(await orders(), [[["2026-12-11"], [["1 frozen pizza", false]], 40]]);
+  assert.deepEqual((await week()).ordered.map((i) => i.label), ["Frozen pizza"]);
+
+  // The other way round: a recipe's ingredient in an order does not hold a typed meal.
+  const other = await weekOfTypedMeals("frozen pizza");
+  await other.cooked("2026-12-07", "1 frozen pizza");
+  await other.placeFirst();
+  await other.typed("2026-12-11", "Frozen pizza");
+  assert.deepEqual(await other.orders(), [[["2026-12-11"], [["Frozen pizza", false]], 40]]);
+
+  // The same where the typed name guesses fresh food and the recipe's keeps.
+  const canned = await weekOfTypedMeals("peaches");
+  await canned.typed("2026-12-07", "Peaches");
+  await canned.cooked("2026-12-11", "1 can peaches");
+  await canned.placeFirst();
+  assert.deepEqual(await canned.orders(), [[["2026-12-11"], [["1 can peaches", false]], 40]]);
+
+  // Needed on one day they are two lines of one order, and the name is priced once.
+  const sameDay = await weekOfTypedMeals("frozen pizza");
+  await sameDay.typed("2026-12-07", "Frozen pizza");
+  await sameDay.cooked("2026-12-07", "1 frozen pizza");
+  assert.deepEqual(await sameDay.orders(), [[["2026-12-07"], [["Frozen pizza", false], ["1 frozen pizza", false]], 40]]);
+});
+
+test("an added item in an order holds a typed meal of its name later in the week", async () => {
+  // A name that keeps, and one that does not.
+  for (const name of ["Frozen pizza", "Milk"]) {
+    const { orders, typed, added, placeFirst } = await weekOfTypedMeals(name.toLowerCase());
+    await added(name);
+    await placeFirst();
+    await typed("2026-12-11", name);
+    assert.deepEqual(await orders(), [[[], [[name, true]], 0]], name);
+  }
+
+  // A staple is bought as an added item is, and holds a typed meal that keeps.
+  const staple = await weekOfTypedMeals("frozen pizza");
+  const extra = await staple.added("Frozen pizza");
+  await call("POST", "/weeks/2026-12-07/staples", { token: staple.token, body: { extra_id: extra.id, every: 1 } });
+  await staple.placeFirst();
+  await staple.typed("2026-12-11", "Frozen pizza");
+  assert.deepEqual(await staple.orders(), [[[], [["Frozen pizza", true]], 0]]);
+
+  // It does not hold what a recipe needs of the same fresh food that day.
+  const both = await weekOfTypedMeals("salmon");
+  await both.added("Salmon");
+  await both.placeFirst();
+  await both.typed("2026-12-11", "Salmon");
+  await both.cooked("2026-12-11", "1 salmon");
+  assert.deepEqual(await both.orders(), [[["2026-12-11"], [["1 salmon", false]], 40]]);
+});
+
+test("a typed meal and a once-a-week ingredient of the same name each go with their own day", async () => {
+  const { orders, typed, cooked, placeFirst } = await weekOfTypedMeals("pasta");
+  await typed("2026-12-07", "Pasta");
+  await cooked("2026-12-11", "1 lb pasta");
+  assert.deepEqual(await orders(), [
+    [["2026-12-07"], [["Pasta", false]], 40],
+    [["2026-12-11"], [["1 lb pasta", false]], 40],
+  ]);
+  await placeFirst();
+  assert.deepEqual(await orders(), [[["2026-12-11"], [["1 lb pasta", false]], 40]]);
+});
+
+test("a typed meal of fresh food keeps a mark it was given, and holds the same food for its day", async () => {
+  const { token, week, orders, typed, cooked, placeFirst } = await weekOfTypedMeals("salmon");
+  await typed("2026-12-07", "Salmon");
+  await placeFirst();
+  // A recipe planned later for that day joins the ordered line, or is held by it in another unit.
+  await cooked("2026-12-07", "1 salmon");
+  assert.deepEqual(await orders(), []);
+  await cooked("2026-12-07", "1 lb salmon");
+  assert.deepEqual(await orders(), [[[], [["1 lb salmon", true]], 0]]);
+
+  // A mark stored under the name and day alone, as typed meals' were, is still the meal's.
+  const other = await weekOfTypedMeals("salmon");
+  await other.typed("2026-12-07", "Salmon");
+  const [{ key }] = (await other.week()).orders[0].items;
+  assert.equal(key, "meal:salmon|@2026-12-07");
+  const { id } = db.prepare("SELECT max(household_id) AS id FROM users").get();
+  db.prepare("INSERT INTO grocery_ordered (household_id, week_start, key) VALUES (?, '2026-12-07', 'salmon|@2026-12-07')").run(id);
+  assert.deepEqual(await other.orders(), []);
+  const { ordered } = await other.week();
+  assert.deepEqual(ordered.map((i) => i.keys), [["salmon|@2026-12-07"]]);
+  await other.place(ordered, false);
+  assert.deepEqual(await other.orders(), [[["2026-12-07"], [["Salmon", false]], 40]]);
+});
+
+test("a typed meal's mark as ordered stays listed by its name after the meal is deleted, and can be taken off", async () => {
+  const { token, week, typed, place, placeFirst } = await weekOfTypedMeals("frozen pizza");
+  const meal = await typed("2026-12-07", "Frozen pizza");
+  await placeFirst();
+  await call("DELETE", `/plan/${meal.id}`, { token });
+  const { ordered } = await week();
+  assert.deepEqual(ordered.map((i) => [i.label, i.price]), [["frozen pizza", 40]]);
+  await place(ordered, false);
+  assert.deepEqual((await week()).ordered, []);
+});
+
+// An app over `database`, and every step of taking it through its old marks.
+const appOver = (database) => createApp({ db: database, mailer: { send: async () => {} }, publicUrl: "http://plates.test" });
+function removeAllOldMealMarks(app) {
+  let weeks = 0;
+  while (app.removeOldMealMarks()) weeks += 1;
+  return weeks;
+}
+const storedMarks = (database) =>
+  database
+    .prepare("SELECT household_id AS h, week_start AS week, key, meal_marks_by_day AS looked FROM grocery_ordered ORDER BY h, week_start, key")
+    .all()
+    .map((row) => [row.h, row.week, row.key, row.looked]);
+
+test("typed meals' whole-week marks stored before they were ordered by the day are removed, once, and no other mark", () => {
+  const dir = mkdtempSync(join(tmpdir(), "plates-marks-"));
+  const path = join(dir, "db.sqlite");
+  let file;
+  try {
+    // A database from before the change: the same tables without the column that records it.
+    file = openDb(path);
+    file.exec("ALTER TABLE grocery_ordered DROP COLUMN meal_marks_by_day");
+    // Household 3's weeks start on Thursday, changed since its marks were made on Monday's date.
+    file.exec("INSERT INTO households (id, week_starts_on) VALUES (1, 1), (2, 1), (3, 4)");
+    const meal = file.prepare("INSERT INTO plan_entries (household_id, date, slot, title, recipe_id, have) VALUES (?, ?, 'dinner', ?, ?, ?)");
+    const typed = (household, date, title, have = 0) => meal.run(household, date, title, null, have);
+    const cooked = (household, date, name, unit = "", have = 0, title = "Supper") => {
+      const { id } = file.prepare("INSERT INTO recipes (household_id, title) VALUES (?, 'Supper') RETURNING id").get(household);
+      file.prepare("INSERT INTO recipe_ingredients (recipe_id, position, quantity, unit, name, section) VALUES (?, 0, 1, ?, ?, 'pantry')").run(id, unit, name);
+      meal.run(household, date, title, id, have);
+    };
+    const mark = file.prepare("INSERT INTO grocery_ordered (household_id, week_start, key) VALUES (?, ?, ?)");
+
+    typed(1, "2026-12-07", "Frozen Pizzas");
+    typed(1, "2026-12-13", "Leftovers", 1);
+    typed(1, "2026-12-08", "Rice");
+    cooked(1, "2026-12-09", "rice", "cup");
+    typed(1, "2026-12-08", "Tacos");
+    cooked(1, "2026-12-10", "taco");
+    typed(1, "2026-12-08", "Chips");
+    cooked(1, "2026-12-10", "chips", "", 1);
+    cooked(1, "2026-12-10", "soup");
+    typed(1, "2026-12-09", "Milk");
+    typed(1, "2026-12-14", "Curry");
+    typed(2, "2026-12-07", "Salad");
+    typed(3, "2026-12-08", "Stew");
+    typed(3, "2026-12-15", "Chili");
+    typed(3, "2026-12-15", "Ramen");
+    cooked(3, "2026-12-16", "ramen");
+    // Household 1's later weeks, and a name household 2 cooks with.
+    typed(1, "2026-12-07", "Pizza");
+    cooked(1, "2026-12-15", "pizza");
+    typed(1, "2026-12-22", "Chili");
+    typed(1, "2026-12-08", "Stew");
+    cooked(2, "2026-12-08", "stew");
+    // A recipe meal's title is not a typed meal's name.
+    cooked(1, "2026-12-08", "beans", "", 0, "Goulash");
+
+    const goes = [
+      [1, "chili|", "2026-12-21"],
+      [1, "frozen pizza|"],
+      [1, "leftover|"],
+      [1, "pizza|"],
+      [1, "rice|"],
+      [1, "stew|"],
+      [2, "salad|"],
+      [3, "chili|"],
+      [3, "stew|"],
+    ];
+    const stays = [
+      [1, "chip|"], // shared with a recipe marked as had
+      [1, "curry|"], // the typed meal of the name is in another week
+      [1, "extra:7"],
+      [1, "goulash|"], // a recipe meal's title
+      [1, "meal:frozen pizza|@2026-12-07"],
+      [1, "milk|@2026-12-09"],
+      [1, "pizza|", "2026-12-14"], // a recipe's, in the week after the typed meal's
+      [1, "rice|cup"],
+      [1, "salad|"], // another household plans it, this one does not
+      [1, "soup|"], // a recipe's
+      [1, "taco|"], // shared with a recipe
+      [2, "frozen pizza|"],
+      [2, "stew|"],
+      [3, "ramen|"],
+    ];
+    // A mark is in the week of 2026-12-07 unless it says another.
+    const inWeek = ([household, key, week = "2026-12-07"]) => [household, week, key];
+    for (const row of [...goes, ...stays]) mark.run(...inWeek(row));
+    file.exec("INSERT INTO staples (id, household_id, name, section) VALUES (1, 1, 'Frozen pizza', 'frozen')");
+    file.exec("INSERT INTO staple_weeks (staple_id, week_start, every, ordered) VALUES (1, '2026-12-07', 1, 1)");
+    file.close();
+
+    const marks = () =>
+      file.prepare("SELECT household_id AS h, week_start AS week, key FROM grocery_ordered ORDER BY h, key, week_start").all().map((row) => [row.h, row.week, row.key]);
+    // Opening the database adds the column and removes nothing.
+    file = openDb(path);
+    assert.equal(marks().length, goes.length + stays.length);
+    assert.deepEqual([...new Set(storedMarks(file).map(([, , , looked]) => looked))], [0]);
+
+    removeAllOldMealMarks(appOver(file));
+    assert.deepEqual(marks(), stays.map(inWeek));
+    assert.deepEqual([...new Set(storedMarks(file).map(([, , , looked]) => looked))], [1]);
+    assert.equal(file.prepare("SELECT ordered FROM staple_weeks").get().ordered, 1);
+
+    // A mark stored since is never removed, though its name is a typed meal's.
+    file.prepare("INSERT INTO grocery_ordered (household_id, week_start, key, meal_marks_by_day) VALUES (1, '2026-12-07', 'frozen pizza|', 1)").run();
+    const after = marks();
+    file.close();
+    file = openDb(path);
+    assert.equal(removeAllOldMealMarks(appOver(file)), 0);
+    assert.deepEqual(marks(), after);
+  } finally {
+    file?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A database holding marks stored before the change, as [household, week, key], each household with a typed "Pizza" in each of those weeks.
+function oldPizzaMarks(...marks) {
+  const database = openDb(":memory:");
+  for (const [household, week] of marks) {
+    database.prepare("INSERT OR IGNORE INTO households (id) VALUES (?)").run(household);
+    database.prepare("INSERT INTO plan_entries (household_id, date, slot, title) VALUES (?, ?, 'dinner', 'Pizza')").run(household, week);
+  }
+  const mark = database.prepare("INSERT INTO grocery_ordered (household_id, week_start, key) VALUES (?, ?, ?)");
+  for (const row of marks) mark.run(...row);
+  return database;
+}
+
+test("each call takes one household's marks of one week, until none is left", () => {
+  const database = oldPizzaMarks(
+    [1, "2026-12-07", "pizza|"],
+    [1, "2026-12-07", "soup|"],
+    [1, "2026-12-14", "pizza|"],
+    [2, "2026-12-07", "pizza|"],
+    [2, "2026-12-14", "extra:1"],
+  );
+  const app = appOver(database);
+
+  assert.equal(app.removeOldMealMarks(), true);
+  assert.deepEqual(storedMarks(database), [
+    [1, "2026-12-07", "soup|", 1],
+    [1, "2026-12-14", "pizza|", 0],
+    [2, "2026-12-07", "pizza|", 0],
+    [2, "2026-12-14", "extra:1", 0],
+  ]);
+
+  assert.equal(app.removeOldMealMarks(), true);
+  assert.deepEqual(storedMarks(database), [
+    [1, "2026-12-07", "soup|", 1],
+    [2, "2026-12-07", "pizza|", 0],
+    [2, "2026-12-14", "extra:1", 0],
+  ]);
+
+  assert.equal(app.removeOldMealMarks(), true);
+  assert.equal(app.removeOldMealMarks(), true);
+  assert.equal(app.removeOldMealMarks(), false);
+  assert.deepEqual(storedMarks(database), [
+    [1, "2026-12-07", "soup|", 1],
+    [2, "2026-12-14", "extra:1", 1],
+  ]);
+  database.close();
+});
+
+test("a mark stored since the change stays beside old marks of its week and name", () => {
+  const database = oldPizzaMarks([1, "2026-12-07", "soup|"], [2, "2026-12-07", "pizza|"], [2, "2026-12-14", "soup|"], [2, "2026-12-28", "pizza|"]);
+  // Household 1 and household 2's other week each plan a typed "Pizza" and hold a mark stored since.
+  const since = database.prepare("INSERT INTO grocery_ordered (household_id, week_start, key, meal_marks_by_day) VALUES (?, ?, 'pizza|', 1)");
+  since.run(1, "2026-12-07");
+  database.prepare("INSERT INTO plan_entries (household_id, date, slot, title) VALUES (2, '2026-12-21', 'dinner', 'Pizza')").run();
+  since.run(2, "2026-12-21");
+  database.prepare("INSERT INTO grocery_ordered (household_id, week_start, key) VALUES (2, '2026-12-21', 'soup|')").run();
+  removeAllOldMealMarks(appOver(database));
+  assert.deepEqual(storedMarks(database), [
+    [1, "2026-12-07", "pizza|", 1],
+    [1, "2026-12-07", "soup|", 1],
+    [2, "2026-12-14", "soup|", 1],
+    [2, "2026-12-21", "pizza|", 1],
+    [2, "2026-12-21", "soup|", 1],
+  ]);
+  database.close();
+});
+
+test("a mark made by marking items as ordered is never taken for an old one", async () => {
+  const { week, typed, cooked, placeFirst } = await weekOfTypedMeals("frozen pizza");
+  const { id } = db.prepare("SELECT max(household_id) AS id FROM users").get();
+  const mine = () => storedMarks(db).filter(([household]) => household === id);
+  await cooked("2026-12-07", "1 frozen pizza");
+  await placeFirst();
+  assert.deepEqual(mine(), [[id, "2026-12-07", "frozen pizza|", 1]]);
+
+  // The recipe's meal gives way to a typed one, and an old mark has the week looked at.
+  db.prepare("DELETE FROM plan_entries WHERE household_id = ?").run(id);
+  await typed("2026-12-07", "Frozen pizza");
+  db.prepare("INSERT INTO grocery_ordered (household_id, week_start, key) VALUES (?, '2026-12-07', 'soup|')").run(id);
+  removeAllOldMealMarks(appOver(db));
+  assert.deepEqual(mine(), [
+    [id, "2026-12-07", "frozen pizza|", 1],
+    [id, "2026-12-07", "soup|", 1],
+  ]);
+  assert.deepEqual((await week()).ordered.map((i) => i.keys), [["frozen pizza|"], ["soup|"]]);
+});
+
+test("the mark of an added item kept from a removed staple is stored as looked at", async () => {
+  const { token, added, placeFirst } = await weekOfTypedMeals("frozen pizza");
+  const { id } = db.prepare("SELECT max(household_id) AS id FROM users").get();
+  const extra = await added("Frozen pizza");
+  const { staple } = (await call("POST", "/weeks/2026-12-07/staples", { token, body: { extra_id: extra.id, every: 1 } })).body;
+  await placeFirst();
+  assert.equal((await call("DELETE", `/weeks/2026-12-07/staples/${staple.id}`, { token })).status, 200);
+  const mine = storedMarks(db).filter(([household]) => household === id);
+  assert.equal(mine.length, 1);
+  assert.match(mine[0][2], /^extra:/);
+  assert.equal(mine[0][3], 1);
+});
+
+test("a week's old marks are removed and counted as looked at together, or not at all", () => {
+  for (const failing of ["BEFORE UPDATE", "BEFORE DELETE"]) {
+    const database = oldPizzaMarks([1, "2026-12-07", "pizza|"], [1, "2026-12-07", "pizzas|x"], [1, "2026-12-07", "soup|"]);
+    const before = storedMarks(database);
+    database.exec(`CREATE TRIGGER stop ${failing} ON grocery_ordered BEGIN SELECT RAISE(ABORT, 'stopped'); END`);
+    assert.throws(() => appOver(database).removeOldMealMarks(), /stopped/, failing);
+    assert.deepEqual(storedMarks(database), before, failing);
+    database.close();
+  }
+});
+
+test("a week that fails does not stop the weeks after it", () => {
+  const database = oldPizzaMarks([1, "2026-12-07", "pizza|"], [2, "2026-12-07", "pizza|"], [3, "2026-12-07", "pizza|"]);
+  database.exec("CREATE TRIGGER stop BEFORE UPDATE ON grocery_ordered WHEN OLD.household_id = 1 BEGIN SELECT RAISE(ABORT, 'stopped'); END");
+  database.prepare("INSERT INTO grocery_ordered (household_id, week_start, key) VALUES (1, '2026-12-07', 'soup|')").run();
+  const app = appOver(database);
+  assert.throws(() => app.removeOldMealMarks(), /stopped/);
+  assert.equal(app.removeOldMealMarks(), true);
+  assert.equal(app.removeOldMealMarks(), true);
+  assert.equal(app.removeOldMealMarks(), false);
+  assert.deepEqual(storedMarks(database), [
+    [1, "2026-12-07", "pizza|", 0],
+    [1, "2026-12-07", "soup|", 0],
+  ]);
+  // The next start looks at it again.
+  database.exec("DROP TRIGGER stop");
+  assert.equal(removeAllOldMealMarks(appOver(database)), 1);
+  assert.deepEqual(storedMarks(database), [[1, "2026-12-07", "soup|", 1]]);
+  database.close();
+});
+
+test("the old marks are taken a week at a time on a timer, which stops when none is left", () => {
+  const database = oldPizzaMarks([1, "2026-12-07", "pizza|"], [1, "2026-12-14", "pizza|"]);
+  const app = appOver(database);
+  const timers = [];
+  const cleared = [];
+  const stop = app.startRemovingOldMealMarks(
+    undefined,
+    (fn, every) => {
+      const timer = { fn, every, unref() { this.unreffed = true; } };
+      timers.push(timer);
+      return timer;
+    },
+    (timer) => cleared.push(timer),
+  );
+  assert.deepEqual([timers.length, timers[0].every, timers[0].unreffed], [1, 250, true]);
+  // Nothing runs until the timer does.
+  assert.equal(storedMarks(database).length, 2);
+  timers[0].fn();
+  assert.equal(storedMarks(database).length, 1);
+  timers[0].fn();
+  assert.equal(storedMarks(database).length, 0);
+  assert.deepEqual(cleared, []);
+  timers[0].fn();
+  assert.deepEqual(cleared, [timers[0]]);
+  stop();
+  database.close();
+});
+
+test("the stop function clears the timer that takes the old marks", () => {
+  const app = appOver(openDb(":memory:"));
+  const timer = { unref() {} };
+  const cleared = [];
+  const stop = app.startRemovingOldMealMarks(undefined, () => timer, (t) => cleared.push(t));
+  assert.deepEqual(cleared, []);
+  stop();
+  assert.deepEqual(cleared, [timer]);
+  // With the real timer, stopping it leaves nothing to wait for.
+  app.startRemovingOldMealMarks()();
+});
+
+test("a week that fails on the timer is logged and does not escape the timer's callback", () => {
+  const database = openDb(":memory:");
+  const app = appOver(database);
+  const timers = [];
+  app.startRemovingOldMealMarks(undefined, (fn) => {
+    timers.push(fn);
+    return {};
+  }, () => {});
+  database.exec("DROP TABLE grocery_ordered");
+  const error = console.error;
+  const logged = [];
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    assert.doesNotThrow(() => timers[0]());
+  } finally {
+    console.error = error;
+  }
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /removing old meal marks failed/);
+});
+
 test("staples are priced like any item and bought in the week's first order, each week", async () => {
   clock += 16 * 60_000;
   const person = await signUp();

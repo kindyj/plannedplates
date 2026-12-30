@@ -34,15 +34,22 @@ export function mergeLines(items) {
 // Whether an order already placed holds what a line buys. Something bought
 // once for the week is held by a placed line of its name; fresh food only by a
 // placed line of its name for the same day, since fresh food for another day
-// is a second purchase.
-function holds(bought, item) {
-  return item.fresh ? bought.get(item.fact)?.has(item.day) === true : bought.has(item.fact);
+// is a second purchase. A typed meal's placed line (`byMeals`) holds fresh food
+// of its name for its day and nothing else. A line with `heldBy` is held by
+// what it names there (and, if `fresh`, by its own day), not by any other line
+// of its name.
+function holds({ bought, byMeals }, item) {
+  if (item.fresh && byMeals.get(item.fact)?.has(item.day)) return true;
+  const held = bought.get(item.fact);
+  if (item.heldBy?.some((source) => held?.has(source))) return true;
+  if (item.fresh) return held?.has(item.day) === true;
+  return !item.heldBy && held !== undefined;
 }
 
 // A line that counts as nothing in an order's total: one an order already
 // placed holds, unless it was added by hand.
-function covered(bought, item) {
-  return !item.added && holds(bought, item);
+function covered(placed, item) {
+  return !item.added && holds(placed, item);
 }
 
 // A remembered price is the price of buying the thing once, and it is kept
@@ -51,11 +58,11 @@ function covered(bought, item) {
 // as nothing, unless the line was added by hand: that is a second purchase.
 // That can only undercount an order, which makes it take more food, never
 // leaves it short.
-function total(items, bought) {
+function total(items, placed) {
   const counted = new Set();
   let sum = 0;
   for (const item of items) {
-    if (counted.has(item.fact) || covered(bought, item)) continue;
+    if (counted.has(item.fact) || covered(placed, item)) continue;
     counted.add(item.fact);
     sum += item.price ?? 0;
   }
@@ -67,18 +74,21 @@ function total(items, bought) {
 // when it belongs to no day), a `group` shared by lines for the same thing on
 // different days, the `fact` its price is remembered under, the `keys` it is
 // marked as ordered by, a `quantity`, `fresh` when it is fresh food bought for
-// its own day, and `added` when it was added by hand. Each line comes back
-// with `covered`: whether it counts as nothing in its order's total. An
-// order's `days` are the days of its dated lines that do count. `bought` is what orders
-// already placed hold: each name, with the days it is held for as fresh food.
+// its own day, `heldBy` when only some placed lines hold it, and `added` when
+// it was added by hand. Each line comes back with `covered`: whether it counts
+// as nothing in its order's total. An order's `days` are the days of its dated
+// lines that do count. `bought` is what orders already placed hold: each name,
+// with the days it is held for as fresh food and the sources a `heldBy` can
+// name. `byMeals` is the same for the placed lines of typed meals.
 //
 // The first order holds the first day's food, every household item and
 // everything that belongs to no day. An order below `target` takes the next
 // day's food as well, and so on; the next order starts where that one stopped.
 // What is left at the end below `target` joins the order before it, so no
 // order is left short when another could have carried it.
-export function buildOrders({ days, items, bought = new Map(), minimum, target }) {
+export function buildOrders({ days, items, bought = new Map(), byMeals = new Map(), minimum, target }) {
   const inWeek = new Set(days);
+  const placed = { bought, byMeals };
   const dated = (item) => item.kind !== "household" && item.day != null && inWeek.has(item.day);
   const anyDay = items.filter((item) => !dated(item));
   const byDay = days
@@ -90,7 +100,7 @@ export function buildOrders({ days, items, bought = new Map(), minimum, target }
   for (const group of byDay) {
     open.days.push(group.day);
     open.items.push(...group.items);
-    if (total(open.items, bought) >= target) {
+    if (total(open.items, placed) >= target) {
       orders.push(open);
       open = { days: [], items: [] };
     }
@@ -105,8 +115,8 @@ export function buildOrders({ days, items, bought = new Map(), minimum, target }
     }
   }
   return orders.map((order) => {
-    const sum = total(order.items, bought);
-    const items = order.items.map((item) => ({ ...item, covered: covered(bought, item) }));
+    const sum = total(order.items, placed);
+    const items = order.items.map((item) => ({ ...item, covered: covered(placed, item) }));
     const days = order.days.filter((day) => items.some((item) => dated(item) && item.day === day && !item.covered));
     return { days, items: mergeLines(items), total: sum, short: sum < minimum };
   });

@@ -54,6 +54,8 @@ function oldDatabase(path) {
   db.exec("ALTER TABLE ai_calls ADD COLUMN purpose TEXT NOT NULL DEFAULT 'suggest' CHECK (purpose IN ('suggest', 'price'))");
   db.exec("ALTER TABLE ai_calls ADD COLUMN user_id INTEGER");
   db.exec("CREATE INDEX ai_calls_user_day ON ai_calls(user_id, utc_day)");
+  // A column added to another table since is there, so that the rebuild is all a start has left to do.
+  db.exec("ALTER TABLE grocery_ordered ADD COLUMN meal_marks_by_day INTEGER NOT NULL DEFAULT 0");
   for (const h of [1, 2, 3]) db.prepare("INSERT INTO households (id, order_minimum, week_starts_on) VALUES (?, ?, ?)").run(h, 20 + h, h);
   for (const [id, household] of [[1, 1], [2, 1], [3, 2], [4, 3]]) {
     db.prepare("INSERT INTO users (id, household_id, email, password_hash, email_verified_at, joined_at) VALUES (?, ?, ?, 'hash', '2026-12-01 10:00:00', ?)").run(id, household, `u${id}@example.com`, id * 1000);
