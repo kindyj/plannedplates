@@ -472,7 +472,7 @@ The lines add up to 468. Slices 1 to 10 are step 2 of the issue (slice 2, the sc
 
 **Size L.** Once the owner says the switch has held, the old path is dead code.
 
-**Covers.** `server/db.js`, `server/backup-check.js`, the SQLite parts of `server/backup.js` (`snapshot`, `startBackup`, `checkCopy`, `restoreBackup`, `closeAccess`, `prepareRestored`), the SQLite implementation of slice 1, `scripts/restore-backup.js`, `scripts/check-backup-access.js`, `scripts/setup-backups.sh` and `azure/backup-*` if nothing uses them, the copy script, `test/db.test.js`, `test/db-before-autoincrement.js`, `test/backup.test.js`, `test/setup-backups.test.js`, the SQLite-only tests in `test/api.test.js`, and the uses of `server/db.js` in `test/hold-list.test.js`.
+**Covers.** `server/db.js`, `server/backup-check.js`, the SQLite parts of `server/backup.js` (`snapshot`, `startBackup`, `checkCopy`, `restoreBackup`, `closeAccess`, `prepareRestored`), the SQLite implementation of slice 1, `scripts/restore-backup.js`, `scripts/check-backup-access.js`, `scripts/setup-backups.sh` and `azure/backup-*` if nothing uses them, the copy script, `test/db.test.js`, `test/db-before-autoincrement.js`, `test/backup.test.js`, `test/setup-backups.test.js`, the SQLite-only tests in `test/api.test.js`, and the uses of `server/db.js` in `test/deploy-conditions.test.js`.
 
 **Inventory lines (232).**
 
@@ -488,12 +488,12 @@ The lines add up to 468. Slices 1 to 10 are step 2 of the issue (slice 2, the sc
 
 - Remove the files and parts above, the two-schema test, the setting's SQLite branch, and `SQLITE_JOURNAL`. `DATA_DIR` stays only if fake mail still uses it.
 - A test that goes is named in the pull request with the reason: what it checked no longer exists, or which test on PostgreSQL checks it.
-- The deploy conditions in `docs/hosting.md` name `server/db.js` today, and a missing file counts as a hold. Issue #149 removes that list, so it merges first.
+- The database condition in `docs/hosting.md` names `server/db.js` today, and a `main` without that file means no deploy. So this slice takes that condition out, with its tests in `test/deploy-conditions.test.js`: on PostgreSQL a deploy that changes the schema waits for nothing (rule 2).
 - What is kept of the blob store code follows from question 8.
 
 **What its tests must show.** The whole suite passes on PGlite and on PostgreSQL. A search for `node:sqlite`, `DatabaseSync`, `PRAGMA` and `openDb` finds nothing.
 
-**Waits on.** The owner's word that the switch has held (question 10). Question 11. Issue #149.
+**Waits on.** The owner's word that the switch has held (question 10). Question 11. Issue #149 is done (merged on 2026-12-30).
 
 **Makes untrue.** `CLAUDE.md`: in "Layout", the words on `server/db.js`, `server/backup.js`, `scripts/restore-backup.js` and the `backup-*` files; the `ADDED_COLUMNS` rule; "SQLite gives the id of a deleted row to the next one made" (the rule it explains stays). `README.md`: "Node's built-in SQLite". `docs/hosting.md`: every line left on the SQLite file, its backup and its restore. `.env.example`: `SQLITE_JOURNAL`, `DATA_DIR`.
 
@@ -705,7 +705,7 @@ Issue #152 moves the server to TypeScript, a folder for each feature. Both touch
 - **#146 (ending a session) after the switch, slice 15.** It needs new columns in `sessions` and a write when a session is used. Before the switch that column would go in two schemas and in the copy.
 - **#52 (staples), #120 (connecting another product) and #137 (the jar) after the switch, for any part that adds a column or a table.** The reason is the same. A new table with household data keeps the rules in `CLAUDE.md`.
 - **#147, #148 and #150** change `createApp` outside the database code. They fit at any time.
-- **#149 (no hold list) before slice 16,** because the list names `server/db.js`. It is best before slice 12, which changes `server/index.js`. The PostgreSQL migrations list is not added to the `data` condition: rule 2 says such a deploy waits for nothing.
+- **#149 (no hold list) is done,** merged on 2026-12-30, so it is ahead of slice 12, which changes `server/index.js`, and slice 16, which removes `server/db.js`. The PostgreSQL migrations list is not added to the database condition: rule 2 says such a deploy waits for nothing.
 - **#122 (the restore's schema check)** is about SQLite files alone. It is worth doing only if it is done well before the switch.
 - **#154 (standard 0.2.0)** touches no route. Whether it brings the database layer is not said on this board.
 - **Any other open issue whose work changes a route in `server/app.js`** (#10 and pull request #58 for one; look at #21, #38, #43, #47, #48, #50, #55, #63, #67, #68 and #69 when they are picked up) merges before that route's slice starts, or begins after it has merged. The two are not open at the same time.
