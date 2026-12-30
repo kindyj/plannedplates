@@ -74,10 +74,9 @@ const STALK_FOODS = new Set(["lemongrass", "asparagus", "leek", "chard", "swiss-
 const CUT_FOODS = new Set(BRUSSELS);
 const STALK_WORDS = new Set(["stalk", "stalks"]);
 const CUT_WORDS = new Set(["shaved", "shredded"]);
-// A herb measured in spoons or pinches is the dried jar in a recipe. Telling
-// dried from fresh in general is a separate piece of work; this keeps such a
-// line where it was. A line with a stalk or a cut word, or one of these foods,
-// is kept there too.
+// A herb measured in spoons or pinches is the dried jar in a recipe, unless the
+// line says it is fresh. A line with a stalk or a cut word, or one of these
+// foods, is read the same way.
 const SPOON_UNITS = new Set(["tsp", "tbsp", "pinch"]);
 const NOT_BY_THE_SPOON = new Set(["chard", "rhubarb", "alfalfa-sprout", "brussell-sprout", "brussel-s-sprout"]);
 
@@ -121,7 +120,7 @@ function listedFoodSection(words, unit) {
     i += food.parts.length;
   }
   if (!found) return undefined;
-  if (SPOON_UNITS.has(unit) && (found.kind === "herb" || NOT_BY_THE_SPOON.has(found.name) || stalks.length || cuts.length)) {
+  if (SPOON_UNITS.has(unit) && !plain.includes("fresh") && (found.kind === "herb" || NOT_BY_THE_SPOON.has(found.name) || stalks.length || cuts.length)) {
     return undefined;
   }
   if (stalks.length && !STALK_FOODS.has(found.name)) return undefined;
@@ -148,9 +147,55 @@ function isPantryButter(name) {
   return only(name.slice(0, match.index), WORDS_BEFORE_BUTTER) && only(name.slice(match.index + match[0].length), WORDS_AFTER_BUTTER);
 }
 
-// Fennel is a vegetable, but its seeds and ground form are spices. A name with
-// one of these words in it is read as it was before fennel was a produce word.
-const SPICE_FORM_WORDS = new Set(["seed", "seeds", "ground", "pollen"]);
+// Beside a produce word, one of these names a spice, tea or extract of it and
+// not the fresh food.
+const FORM_WORDS = new Set("ground dried crushed cracked flakes powder seed seeds salt seasoning extract tea".split(" "));
+// Peppers that are a spice by their own name.
+const SPICE_PEPPERS = new Set(["black", "white", "cayenne"]);
+// The juices bought as the fruit.
+const FRESH_JUICES = new Set(["lemon", "lemons", "lime", "limes"]);
+
+function isProduceWord(word = "") {
+  if ((SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word))) === "produce") return true;
+  return LISTED_FOOD_PARTS.some(({ section, parts, kind }) => section === "produce" && parts.length === 1 && isForm(word, parts[0], kind));
+}
+
+// The places, among the words of a name, of the produce words that name a
+// spice, juice, tea or extract. Words are beside each other with only spaces,
+// hyphens or colors between them, so "red pepper, ground beef" has no "ground
+// pepper"; a comma is passed over only before a "ground", "seed" or "seeds"
+// that ends the name ("fennel, ground"). The produce words in a row with one
+// are part of the same name, as in "lemon pepper seasoning". A juice is named
+// for the word before it: "juice oranges" are oranges.
+function spicePlaces(name) {
+  const places = new Set();
+  let at = 0;
+  for (const part of name.replace(/,(?= *(?:ground|seeds?) *$)/, " ").split(/[^a-z\s&-]+/)) {
+    // "&" is kept as a word for "salt & pepper"; it has no place in the name.
+    const all = (part.match(/[a-z]+|&/g) ?? []).map((word) => ({ word, at: word === "&" ? -1 : at++ }));
+    const words = all.filter(({ word }) => !COLORS.has(word));
+    const found = [];
+    all.forEach(({ word }, i) => {
+      if (word !== "pepper") return;
+      const before = all[i - 1]?.word;
+      if (SPICE_PEPPERS.has(before) || ((before === "and" || before === "&") && all[i - 2]?.word === "salt")) {
+        found.push(words.indexOf(all[i]));
+      }
+    });
+    words.forEach(({ word }, i) => {
+      const before = words[i - 1]?.word;
+      const after = words[i + 1]?.word;
+      if (!isProduceWord(word)) return;
+      if (FORM_WORDS.has(before) || FORM_WORDS.has(after) || (after === "juice" && !FRESH_JUICES.has(word))) found.push(i);
+    });
+    for (const i of found) {
+      places.add(words[i].at);
+      for (let j = i - 1; isProduceWord(words[j]?.word); j--) places.add(words[j].at);
+      for (let j = i + 1; isProduceWord(words[j]?.word); j++) places.add(words[j].at);
+    }
+  }
+  return places;
+}
 
 function singular(word) {
   if (word.endsWith("ies")) return word;
@@ -160,22 +205,25 @@ function singular(word) {
 
 // Best guess at the store section from the ingredient's name. "frozen" wins
 // over the food it describes; canned, dried and soup names are shelved in the
-// pantry. Otherwise a meat word decides, because a dish named for a meat is
-// bought as that meat ("chicken and broccoli", "lemon chicken"); with no meat
+// pantry. A produce word that names a spice, juice, tea or extract does not
+// count, unless the line says "fresh". Otherwise a meat word decides, because a
+// dish named for a meat is bought as that meat ("chicken and broccoli", "lemon chicken"); with no meat
 // word, the last word that names a food decides, because the last word is what
 // is bought ("garlic bread" is bread, "corn tortillas" are tortillas).
 export function guessSection(name, unit = "") {
   const words = name.toLowerCase().match(/[a-z]+/g) ?? [];
   if (words.includes("frozen")) return "frozen";
-  if (words.some((w) => ["canned", "dried", "powder", "sauce", "soup", "paste", "broth", "stock", "oil"].includes(w))) {
-    return "pantry";
-  }
+  const spices = spicePlaces(name.toLowerCase());
+  const fresh = words.includes("fresh");
+  if (words.some((w) => ["canned", "sauce", "soup", "paste", "broth", "stock", "oil"].includes(w))) return "pantry";
+  if (!fresh && words.some((w) => w === "dried" || w === "powder")) return "pantry";
   if (isPantryButter(name.toLowerCase())) return "pantry";
   // A canned or jarred line is shelved as it was before the listed foods.
   const listed = unit === "can" ? undefined : listedFoodSection(words, unit);
   if (listed) return listed;
-  const spiced = words.includes("fennel") && words.some((w) => SPICE_FORM_WORDS.has(w));
-  const sections = words.filter((w) => !(spiced && w === "fennel")).map((word) => SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word))).filter(Boolean);
+  // Fennel pollen is kept as it was pending the open question on #78.
+  const pollen = words.includes("fennel") && words.includes("pollen");
+  const sections = words.filter((w, i) => !(pollen && w === "fennel") && (fresh || !spices.has(i))).map((word) => SECTION_BY_WORD.get(word) ?? SECTION_BY_WORD.get(singular(word))).filter(Boolean);
   return sections.includes("meat") ? "meat" : (sections.at(-1) ?? "pantry");
 }
 
